@@ -207,6 +207,38 @@ def test_the_sweep_asks_each_payment_with_its_own_businesss_key(monkeypatch):
                                                    (KEY_B, "/collections/status/r-b")]
 
 
+def test_only_a_request_that_certainly_went_nowhere_is_failed(monkeypatch):
+    """"failed" tells the payer to try again, which sends a new prompt. So it
+    is kept for requests that certainly sent none."""
+    import httpx
+    account = payments.Account("lenco", KEY_A, "live", "owner-A")
+
+    def answer(status_code, body):
+        monkeypatch.setattr(payments, "_lenco_request", lambda *a, **k: _Resp(status_code, body))
+
+    def raises(e):
+        def boom(*a, **k):
+            raise e
+        monkeypatch.setattr(payments, "_lenco_request", boom)
+
+    collect = lambda: payments.collect(account, "airtel", "ref-1", 100, "ZMW", "0971111111")  # noqa: E731
+    # Lenco already holds this reference: its one prompt went out.
+    answer(400, {"status": False, "message": "Duplicate reference", "data": None})
+    assert collect() == "pending"
+    # Lenco turned it down, or was never reached: nothing went out.
+    answer(400, {"status": False, "message": "Invalid phone number"})
+    assert collect() == "failed"
+    raises(httpx.ConnectError("refused"))
+    assert collect() == "failed"
+    # The answer timed out, broke, or Lenco failed part way: it may have gone out.
+    raises(httpx.ReadTimeout("slow"))
+    assert collect() == "unclear"
+    answer(502, {"message": "Bad gateway"})
+    assert collect() == "unclear"
+    raises(ValueError("garbled"))
+    assert collect() == "unclear"
+
+
 def test_lencos_answers_are_read_correctly():
     assert payments._lenco_state("pay-offline") == "pending"      # waiting for the PIN
     assert payments._lenco_state("successful") == "successful"

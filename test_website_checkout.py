@@ -427,6 +427,116 @@ def test_a_card_window_closed_without_paying_stops_being_checked(site):
     assert late["status"] == "successful" and site.db.rows["bookings"][0]["status"] == "confirmed"
 
 
+# ── One prompt per payment, even when Lenco answers late ─────────────────────
+# 29 Nov 2026: the mobile money prompt came twice. Lenco sent the prompt but
+# its answer did not reach AI-BOS in time, so the page said "please try again"
+# and nothing had been written down for the check that stops a second prompt.
+
+def _initiate(site, token, phone="0971111111"):
+    return site.client.post(f"/pay/stay/{token}/initiate", json={"network": "airtel", "payer_phone": phone})
+
+
+def _momo_asks(site):
+    return [c for c in site.lenco.calls if c[2] == "/collections/mobile-money"]
+
+
+def test_a_prompt_lenco_answers_late_is_waited_for_and_never_sent_twice(site, monkeypatch):
+    import httpx
+    _connect(site)
+    token = _book(site)["pay_token"]
+    lenco = site.lenco
+
+    def late(account, method, path, body=None):
+        out = lenco(account, method, path, body)          # Lenco takes it: the prompt goes out
+        if path == "/collections/mobile-money":
+            raise httpx.ReadTimeout("the answer never came")
+        return out
+    monkeypatch.setattr(payments, "_lenco_request", late)
+
+    first = _initiate(site, token)
+    assert first.status_code == 200, first.text           # not "failed, try again"
+    ref = first.json()["reference"]
+    assert first.json()["status"] == "pending"
+    rows = site.db.rows["booking_payments"]
+    assert [(r["reference"], r["status"]) for r in rows] == [(ref, "pending")]
+
+    # Pay tapped again, the number typed another way: nothing more is sent,
+    # and the page is told which prompt to wait for.
+    again = _initiate(site, token, phone="+260 97 111 1111")
+    assert again.status_code == 409 and again.json()["reference"] == ref
+    assert "already on" in again.json()["detail"]
+    assert len(_momo_asks(site)) == 1 and len(rows) == 1
+
+    # Lenco has it, so the page waits for the PIN, and paying confirms the stay.
+    assert site.client.get(f"/pay/stay/{token}/status/{ref}").json()["status"] == "pending"
+    site.lenco.pays(ref, 6000, kind="mobile-money")
+    done = site.client.get(f"/pay/stay/{token}/status/{ref}").json()
+    assert (done["status"], done["confirmed"]) == ("successful", True)
+    assert len(_live(site.db, "CustomerPayment")) == 1
+
+
+def test_a_prompt_that_never_reached_lenco_is_let_go_so_the_guest_can_pay(site, monkeypatch):
+    import httpx
+    _connect(site)
+    token = _book(site)["pay_token"]
+    lenco = site.lenco
+
+    def lost(account, method, path, body=None):
+        if path == "/collections/mobile-money":
+            raise httpx.ReadTimeout("lost on the way")    # and Lenco never got it
+        return lenco(account, method, path, body)
+    monkeypatch.setattr(payments, "_lenco_request", lost)
+
+    ref = _initiate(site, token).json()["reference"]
+    row = site.db.rows["booking_payments"][0]
+    status = lambda: site.client.get(f"/pay/stay/{token}/status/{ref}").json()["status"]  # noqa: E731
+    assert status() == "pending"                           # just sent: give Lenco time
+    row["created_at"] = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    assert status() == "failed"                            # Lenco never heard of it
+    assert site.db.rows["bookings"][0]["status"] == "pending"
+
+    monkeypatch.setattr(payments, "_lenco_request", lenco)
+    res = _initiate(site, token)
+    assert res.status_code == 200 and res.json()["reference"] != ref
+
+
+def test_a_prompt_lenco_could_not_be_reached_for_says_so_at_once(site, monkeypatch):
+    import httpx
+    _connect(site)
+    token = _book(site)["pay_token"]
+    lenco = site.lenco
+
+    def down(account, method, path, body=None):
+        if path == "/collections/mobile-money":
+            raise httpx.ConnectError("no connection")     # nothing left AI-BOS
+        return lenco(account, method, path, body)
+    monkeypatch.setattr(payments, "_lenco_request", down)
+
+    res = _initiate(site, token)
+    assert res.status_code == 502 and "try again" in res.json()["detail"]
+    assert site.db.rows["booking_payments"][0]["status"] == "failed"
+    monkeypatch.setattr(payments, "_lenco_request", lenco)
+    assert _initiate(site, token).status_code == 200      # nothing is on the phone
+
+
+def test_a_payment_let_go_is_still_recorded_when_lenco_says_it_was_paid(site):
+    import hashlib
+    import hmac
+    _connect(site)
+    token = _book(site)["pay_token"]
+    ref = _initiate(site, token).json()["reference"]
+    row = site.db.rows["booking_payments"][0]
+    row["status"] = "failed"                               # let go as never reached
+    site.lenco.pays(ref, 6000, kind="mobile-money")
+    raw = json.dumps({"event": "collection.successful", "data": {"reference": ref}}).encode()
+    signature = hmac.new(hashlib.sha256(KEY.encode()).hexdigest().encode(), raw, hashlib.sha512).hexdigest()
+
+    res = site.client.post("/payments/lenco/webhook", content=raw, headers={"X-Lenco-Signature": signature})
+    assert res.status_code == 200 and res.json()["status"] == "successful"
+    assert row["status"] == "successful" and site.db.rows["bookings"][0]["status"] == "confirmed"
+    assert len(_live(site.db, "CustomerPayment")) == 1
+
+
 def test_a_disconnected_account_never_lets_the_simulation_confirm_a_booking(site, monkeypatch):
     _connect(site)
     token = _book(site)["pay_token"]

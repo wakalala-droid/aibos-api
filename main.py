@@ -6508,49 +6508,87 @@ class PublicPayRequest(BaseModel):
 PROMPT_WAIT_SECONDS = 120
 
 
-def _prompt_still_waiting(db, table: str, key_col: str, key_val, phone: str) -> None:
-    """Refuse a new prompt to a phone that already has one waiting. A failed
-    check never stands between a payer and paying."""
+def _prompt_waiting(db, table: str, key_col: str, key_val, phone: str) -> Optional[Dict[str, str]]:
+    """The prompt still waiting on this phone, if there is one, as
+    {"reference", "message"}. A failed check never stands between a payer
+    and paying."""
     from datetime import datetime, timedelta, timezone
     since = (datetime.now(timezone.utc) - timedelta(seconds=PROMPT_WAIT_SECONDS)).isoformat()
     try:
-        res = (db.table(table).select("payer_phone,created_at").eq(key_col, key_val)
-               .eq("status", "pending").gte("created_at", since).limit(20).execute())
+        res = (db.table(table).select("reference,payer_phone,created_at").eq(key_col, key_val)
+               .eq("status", "pending").gte("created_at", since)
+               .order("created_at", desc=True).limit(20).execute())
         rows = getattr(res, "data", None) or []
     except Exception as e:  # noqa: BLE001
         log.info("[pay] prompt check skipped: %s", e)
-        return
+        return None
     want = payments._normalize_msisdn(phone)
-    if any(payments._normalize_msisdn(r.get("payer_phone") or "") == want for r in rows):
-        shown = want[-9:]
-        masked = f"0{shown[:2]}••••{shown[-3:]}" if len(shown) == 9 else "that phone"
-        raise HTTPException(status_code=409, detail=(
-            f"A payment request is already on {masked}. Approve it there, or wait 2 minutes "
-            "to send a new one, so you are not asked to pay twice."))
+    for r in rows:
+        if payments._normalize_msisdn(r.get("payer_phone") or "") == want:
+            shown = want[-9:]
+            masked = f"0{shown[:2]}••••{shown[-3:]}" if len(shown) == 9 else "that phone"
+            return {"reference": str(r.get("reference") or ""), "message": (
+                f"A payment request is already on {masked}. Approve it there, or wait 2 minutes "
+                "to send a new one, so you are not asked to pay twice.")}
+    return None
+
+
+def _prompt_still_waiting(db, table: str, key_col: str, key_val, phone: str) -> None:
+    """Refuse a new prompt to a phone that already has one waiting."""
+    waiting = _prompt_waiting(db, table, key_col, key_val, phone)
+    if waiting:
+        raise HTTPException(status_code=409, detail=waiting["message"])
+
+
+_MOBILE_MONEY_OFF = ("Paying by mobile money isn’t switched on for this business yet. "
+                     "Please pay them directly.")
 
 
 def _collect_for(db, owner_id: str, network: str, reference: str, amount: float,
-                 currency: str, phone: str) -> tuple[str, Optional[payments.Account]]:
+                 currency: str, phone: str, table: Optional[str] = None,
+                 row: Optional[Dict[str, Any]] = None) -> tuple[str, Optional[payments.Account]]:
     """Start a collection into the account of the business that issued the
     link and nowhere else. Turns every outcome a payer can meet into a plain
-    HTTP answer, so the two payment-link routes cannot drift apart."""
+    HTTP answer, so the two payment-link routes cannot drift apart.
+
+    Given a `table` and its `row`, the payment is written down as pending
+    BEFORE Lenco is asked. Lenco can put the prompt on the payer's phone and
+    still answer late or not at all. A payment written down only after the
+    answer was one the one-prompt-at-a-time check could not see, so a payer
+    told "please try again" was sent a second prompt (29 Nov 2026). Now an
+    answer that timed out is "pending": the page waits and asks about the
+    reference. Only a request that certainly went nowhere is "failed", and
+    then the payer may ask again straight away."""
     if network not in payments.LENCO_NETWORKS:
         raise HTTPException(status_code=400, detail="Choose MTN, Airtel or Zamtel.")
     if not (phone or "").strip():
         raise HTTPException(status_code=400, detail="Enter the phone number to charge.")
     account = payment_accounts.for_owner(db, owner_id)
+    if account is None and not payments.SIMULATION_ENABLED:
+        raise HTTPException(status_code=503, detail=_MOBILE_MONEY_OFF)
+    if table and row is not None:
+        record = {**row, "status": "pending"}
+        if account is not None:
+            record["provider"] = account.provider      # migration 0038
+        db.table(table).insert(record).execute()
+
+    def nothing_sent(status_code: int, detail: str) -> HTTPException:
+        if table:
+            try:
+                db.table(table).update({"status": "failed"}).eq("reference", reference).execute()
+            except Exception as e:  # noqa: BLE001 (the payer still hears why)
+                log.warning("[pay] could not mark %s failed: %s", reference, e)
+        return HTTPException(status_code=status_code, detail=detail)
+
     try:
         state = payments.collect(account, network, reference, amount, currency, phone)
     except payments.CollectRefused as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise nothing_sent(400, str(e))
     if state == "unconfigured":
-        raise HTTPException(
-            status_code=503,
-            detail="Paying by mobile money isn’t switched on for this business yet. "
-                   "Please pay them directly.")
+        raise nothing_sent(503, _MOBILE_MONEY_OFF)
     if state == "failed":
-        raise HTTPException(status_code=502, detail="Could not reach the mobile money provider. Please try again.")
-    return state, account
+        raise nothing_sent(502, "Could not reach the mobile money provider. Please try again.")
+    return ("pending" if state == "unclear" else state), account
 
 
 @app.post("/pay/{token}/initiate")
@@ -6579,26 +6617,22 @@ def public_pay_initiate(token: str, body: PublicPayRequest, request: Request):
     reference = str(uuid.uuid4())
     network = (body.network or "").lower()
     _prompt_still_waiting(db, "invoice_payments", "invoice_id", inv["id"], body.payer_phone)
-    state, account = _collect_for(db, inv["user_id"], network, reference, amount,
-                                  currency, body.payer_phone)
 
     # PERSISTED, unlike the subscription flow's in-memory dict: the customer may
     # approve the prompt minutes from now and the webhook may land after a
     # deploy. A reference the server forgot is money taken with no invoice
-    # settled. See migration 0025.
+    # settled. See migration 0025. Written before Lenco is asked (_collect_for).
     row = {
         "invoice_id": inv["id"],
         "user_id": inv["user_id"],
         "reference": reference,
         "network": network,
-        "payer_phone": body.payer_phone.strip(),
+        "payer_phone": (body.payer_phone or "").strip(),
         "amount": amount,
         "currency": currency,
-        "status": state,
     }
-    if account is not None:
-        row["provider"] = account.provider         # migration 0038
-    db.table("invoice_payments").insert(row).execute()
+    state, _account = _collect_for(db, inv["user_id"], network, reference, amount,
+                                   currency, body.payer_phone, "invoice_payments", row)
 
     return {"ok": True, "reference": reference, "status": state, "amount": amount, "currency": currency}
 
@@ -6707,17 +6741,8 @@ def public_pay_status(token: str, reference: str, request: Request):
 
     status = row["status"]
     if status == "pending":
-        created = row.get("created_at")
-        ts = None
-        if created:
-            try:
-                from datetime import datetime as _dt
-                ts = _dt.fromisoformat(str(created).replace("Z", "+00:00")).timestamp()
-            except ValueError:
-                ts = None
-        status = _settle_invoice_payment(
-            db, row, payments.collection_status(payment_accounts.for_owner(db, row["user_id"]),
-                                                row["network"], reference, ts))
+        detail = _collection_detail_for(payment_accounts.for_owner(db, row["user_id"]), row)
+        status = _settle_invoice_payment(db, row, _resolved(row, detail))
 
     return {"ok": True, "reference": reference, "status": status}
 
@@ -6865,17 +6890,19 @@ def public_stay_initiate(token: str, body: PublicPayRequest, request: Request):
     currency = booking.get("currency") or "ZMW"
     reference = str(uuid.uuid4())
     network = (body.network or "").lower()
-    _prompt_still_waiting(db, "booking_payments", "booking_id", booking["id"], body.payer_phone)
-    state, account = _collect_for(db, booking["user_id"], network, reference, amount,
-                                  currency, body.payer_phone)
+    waiting = _prompt_waiting(db, "booking_payments", "booking_id", booking["id"], body.payer_phone)
+    if waiting:
+        # With that prompt's reference, so the page waits for it. Otherwise a
+        # guest who then approves it is left looking at an error.
+        return JSONResponse(status_code=409, content={"detail": waiting["message"],
+                                                      "reference": waiting["reference"]})
     row = {
         "booking_id": booking["id"], "user_id": booking["user_id"], "reference": reference,
-        "network": network, "payer_phone": body.payer_phone.strip(),
-        "amount": amount, "currency": currency, "status": state, "settled": False,
+        "network": network, "payer_phone": (body.payer_phone or "").strip(),
+        "amount": amount, "currency": currency, "settled": False,
     }
-    if account is not None:
-        row["provider"] = account.provider         # migration 0038
-    db.table("booking_payments").insert(row).execute()
+    state, _account = _collect_for(db, booking["user_id"], network, reference, amount,
+                                   currency, body.payer_phone, "booking_payments", row)
     return {"ok": True, "reference": reference, "status": state, "amount": amount, "currency": currency}
 
 
@@ -7034,6 +7061,30 @@ def _collection_detail_for(account: Optional[payments.Account], row: Dict[str, A
                                       created.timestamp() if created else None)
 
 
+# A mobile money request Lenco has never heard of this long after it was sent
+# never reached Lenco (it was lost on the way, or Lenco failed before writing
+# it down), so nothing is on the payer's phone and they may ask again. Lenco
+# writes a request down the moment it takes it, so this is generous. A card
+# reference only reaches Lenco once the guest pays, so a card window is given
+# far longer (CARD_WINDOW_SECONDS).
+PROMPT_UNHEARD_SECONDS = 90
+
+
+def _resolved(row: Dict[str, Any], detail: Dict[str, Any]) -> str:
+    """The status to settle a still-pending collection with: Lenco's own, or
+    "failed" once Lenco has gone long enough without ever hearing of it.
+    Lenco's webhook still settles it if Lenco later says it was paid."""
+    state = detail.get("status") or "pending"
+    if state != "pending" or detail.get("found") is not False:
+        return state
+    from datetime import datetime, timezone
+    created = entitlements._parse_ts(row.get("created_at"))
+    limit = CARD_WINDOW_SECONDS if row.get("network") == payments.CARD else PROMPT_UNHEARD_SECONDS
+    if created and (datetime.now(timezone.utc) - created).total_seconds() > limit:
+        return "failed"
+    return state
+
+
 @app.post("/pay/stay/{token}/card")
 def public_stay_card(token: str, request: Request):
     """Start a card payment for what the stay is due.
@@ -7083,7 +7134,7 @@ def public_stay_status(token: str, reference: str, request: Request):
     status = row["status"]
     if status == "pending":
         detail = _collection_detail_for(payment_accounts.for_owner(db, row["user_id"]), row)
-        status = _settle_booking_payment(db, row, detail["status"], detail)
+        status = _settle_booking_payment(db, row, _resolved(row, detail), detail)
     out = {"ok": True, "reference": reference, "status": status}
     if status == "successful":
         # Paying a website request confirms it. The page says which happened:
@@ -7224,7 +7275,10 @@ async def lenco_webhook(request: Request):
             account = payment_accounts.for_owner(db, row["user_id"])
             if account is None or not payments.lenco_signature_ok(account.secret, raw, signature):
                 raise HTTPException(status_code=403, detail="Invalid signature")
-            if row.get("status") != "pending":
+            # A payment let go as never having reached Lenco, or a card window
+            # closed off, is asked about again: if Lenco now says it was paid,
+            # the money is real and is recorded.
+            if row.get("status") not in ("pending", "failed"):
                 return {"ok": True, "status": row.get("status")}
             if table == "booking_payments":
                 # With what Lenco says arrived: a card amount is the payer's to set.
@@ -8503,9 +8557,6 @@ def sweep_pending_payments(db) -> dict:
             accounts[owner] = payment_accounts.for_owner(db, owner)
         return _collection_detail_for(accounts[owner], row)
 
-    def business_status(row) -> str:
-        return business_detail(row)["status"]
-
     try:
         subs = (db.table("subscription_payments").select("*").eq("status", "pending")
                 .gte("created_at", since).limit(200).execute()) if platform_live else None
@@ -8558,7 +8609,7 @@ def sweep_pending_payments(db) -> dict:
                 .gte("created_at", since).limit(200).execute())
         for row in getattr(invs, "data", None) or []:
             try:
-                if _settle_invoice_payment(db, row, business_status(row)) != "pending":
+                if _settle_invoice_payment(db, row, _resolved(row, business_detail(row))) != "pending":
                     out["invoices"] += 1
             except Exception as e:  # noqa: BLE001
                 out["errors"] += 1
@@ -8572,16 +8623,11 @@ def sweep_pending_payments(db) -> dict:
         for row in getattr(stays, "data", None) or []:
             try:
                 detail = business_detail(row)
-                state = detail["status"]
-                if (row.get("network") == payments.CARD and state == "pending"
-                        and detail.get("found") is False):
-                    # A card window closed without paying: Lenco has never heard
-                    # of the reference. Let it go after a while, so abandoned
-                    # windows are not asked about for two days.
-                    created = entitlements._parse_ts(row.get("created_at"))
-                    if created and (datetime.now(timezone.utc) - created).total_seconds() > CARD_WINDOW_SECONDS:
-                        state = "failed"
-                if _settle_booking_payment(db, row, state, detail) != "pending":
+                # A card window closed without paying, or a prompt that never
+                # reached Lenco: Lenco has never heard of the reference, and
+                # after a while it is let go (_resolved), so it is not asked
+                # about for two days.
+                if _settle_booking_payment(db, row, _resolved(row, detail), detail) != "pending":
                     out["stays"] += 1
             except Exception as e:  # noqa: BLE001
                 out["errors"] += 1

@@ -348,9 +348,12 @@ def collect(account: Optional[Account], network: str, reference: str, amount: fl
             currency: str, phone: str) -> str:
     """Ask the payer's phone for `amount`, paid into `account`.
 
-    Returns 'pending' (the prompt is on its way), 'successful', 'failed' (the
-    provider could not be reached) or 'unconfigured' (this business has no
-    account). Raises CollectRefused with a sentence for the payer."""
+    Returns 'pending' (the prompt is on its way), 'successful', 'failed'
+    (nothing was sent: Lenco turned it down or could not be reached),
+    'unclear' (Lenco's answer timed out or came back broken, so the prompt may
+    be on the phone already: treat it as pending and ask about the reference)
+    or 'unconfigured' (this business has no account). Raises CollectRefused
+    with a sentence for the payer."""
     if account is None:
         if SIMULATION_ENABLED:
             log.info("[payments] SIMULATION collect %s %s %s%s", network, reference, currency, amount)
@@ -368,8 +371,11 @@ def collect(account: Optional[Account], network: str, reference: str, amount: fl
     except CollectRefused:
         raise
     except Exception as e:  # noqa: BLE001 (the message never carries the key)
-        log.error("[payments] lenco collect failed for %s (%s): %s", account.owner, network, e)
-        return "failed"
+        if _never_reached_a_phone(e):
+            log.error("[payments] lenco collect failed for %s (%s): %s", account.owner, network, e)
+            return "failed"
+        log.warning("[payments] lenco collect unclear for %s (%s): %s", account.owner, network, e)
+        return "unclear"
 
 
 def collection_status(account: Optional[Account], network: str, reference: str,
@@ -440,6 +446,21 @@ def _lenco_state(raw) -> str:
     return {"successful": "successful", "failed": "failed"}.get(str(raw or "").lower(), "pending")
 
 
+class _LencoRefused(RuntimeError):
+    """Lenco answered and turned the request down, so nothing went to a phone."""
+
+
+def _never_reached_a_phone(e: Exception) -> bool:
+    """True only when a collection request certainly did nothing: Lenco turned
+    it down, or no connection to Lenco was ever made. A timed-out or broken
+    answer is not one of these. Lenco may have taken the request and sent the
+    prompt, and telling the payer to try again would send a second one."""
+    if isinstance(e, _LencoRefused):
+        return True
+    import httpx
+    return isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+
+
 def _lenco_collect(account: Account, network: str, reference: str, amount: float, phone: str) -> str:
     r = _lenco_request(account, "POST", "/collections/mobile-money", {
         "amount": float(_amount(amount)),
@@ -451,11 +472,19 @@ def _lenco_collect(account: Account, network: str, reference: str, amount: float
     })
     body = _json(r)
     code = str(body.get("errorCode") or "")
+    message = str(body.get("message"))[:160]
     if code == "12":
         raise CollectRefused(f"That number is not registered for {_NETWORK_NAMES[network]} mobile money. "
                              "Check it and try again.")
+    if r.status_code == 400 and "duplicate reference" in message.lower():
+        # Lenco already holds this very request. It takes a reference once
+        # only, so the prompt went out once and will not go out again.
+        return "pending"
+    if 400 <= r.status_code < 500:
+        raise _LencoRefused(f"Lenco {r.status_code} errorCode={code or '-'}: {message}")
     if r.status_code not in (200, 201):
-        raise RuntimeError(f"Lenco {r.status_code} errorCode={code or '-'}: {str(body.get('message'))[:160]}")
+        # A server error: Lenco may have acted on the request before failing.
+        raise RuntimeError(f"Lenco {r.status_code} errorCode={code or '-'}: {message}")
     data = body.get("data") or {}
     state = _lenco_state(data.get("status"))
     if state == "failed":
