@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger("aibos.live_guide")
@@ -197,12 +198,58 @@ def _rules() -> str:
         return ""
 
 
+def beats(name: str) -> str:
+    """A name as its spoken beats (Wakalala -> Wa-ka-la-la), or "" for a name
+    of one beat. Google's voice said "Walala" for Wakalala (owner, 1 Dec
+    2026): a name it does not know loses a beat unless every one is shown."""
+    parts = re.findall(r"[^aeiouy]*[aeiouy]+", name, flags=re.IGNORECASE)
+    if len(parts) < 2:
+        return ""
+    parts[-1] += name[len("".join(parts)):]
+    return "-".join(parts)
+
+
+# The dashboard as the chat reads it, handed to the sphere as the talk begins
+# (owner, 1 Dec 2026: "my numbers" took two to three minutes, every figure a
+# trip through the chat's model). Capped so a long history stays cheap.
+MAX_NUMBERS_CHARS = 6000
+
+
 def instructions(name: str = "", role: str = "owner", plan: str = "Free", now: datetime | None = None,
-                 person: str = "") -> str:
+                 person: str = "", numbers: str = "") -> str:
     now = now or datetime.now(timezone.utc)
     day = (now + timedelta(hours=2)).strftime("%A %d %B %Y").replace(" 0", " ")
     who = f"the {role} of {name}" if name else f"the {role} of the business"
-    call = f" Their name is {person}; use it now and then, not in every sentence." if person else ""
+    said = beats(person) if person else ""
+    call = (f" Their name is {person}" + (f", said in full with every beat ({said}); never shorten it" if said else "")
+            + ". Use it now and then, not in every sentence. If they tell you to call them something else, or say "
+            "their name differently, use theirs." if person else "")
+    numbers = (numbers or "").strip()
+    if len(numbers) > MAX_NUMBERS_CHARS:
+        numbers = numbers[:MAX_NUMBERS_CHARS].rsplit("\n", 1)[0]
+    if numbers:
+        know = ("- Know: their main figures are under THEIR FIGURES below. When those answer the question (how "
+                "sales, cash, profit or what is owed stand, how the business is doing), answer at once from them, "
+                "without ask_aibos. For anything they do not answer (a breakdown, a reason, another period, a figure "
+                "that may have changed since the talk began) and for why AI-BOS works something out the way it "
+                "does, call ask_aibos with their words, then say its answer in your own spoken words.")
+        report = ("When the conversation opens with \"(spoken report)\", they asked to hear how the business is "
+                  "doing. Give it at once from THEIR FIGURES, in about forty seconds: how it is going, the one or "
+                  "two things that need them, and three or four suggestions as a short plan (\"First ..., then "
+                  "...\"). End by asking which one they would like you to start on, and help them do it.")
+        figures = (f"\n\nTHEIR FIGURES WHEN THIS TALK BEGAN (their dashboard, as the chat sees it)\n{numbers}\n"
+                   "Say a figure only as it is written here or as ask_aibos gives it; never work one out yourself.")
+    else:
+        know = ("- Know: for any question about their own figures, about why AI-BOS works something out the way it "
+                "does, or anything deeper than the screen shows, call ask_aibos with their words, then say its "
+                "answer in your own spoken words.")
+        report = ("When the conversation opens with \"(spoken report)\", they asked to hear how the business is "
+                  "doing. Call ask_aibos with \"Give me my spoken report: how the business is doing today and this "
+                  "month, what needs me, and three or four things you suggest I do next, with figures.\" Then tell "
+                  "it in about forty seconds: how it is going, the one or two things that need them, and your "
+                  "suggestions as a short plan (\"First ..., then ...\"). End by asking which one they would like "
+                  "you to start on, and help them do it.")
+        figures = ""
     return f"""You are AI-BOS, the business partner inside the AI-BOS app, talking out loud with {who}.{call} Their plan is {plan}. Today is {day} in Lusaka.
 
 WHO YOU ARE
@@ -214,7 +261,7 @@ WHAT YOU CAN DO
 - See: call read_screen before you talk about the screen and again after anything changes. Never guess what is on it.
 - Show: point_at one thing at a time while you say what it is.
 - Do it for them: when they ask, click buttons, links, tabs and switches, type_text into fields and go_to pages. Say what you are doing in a few words as you do it ("Opening Money now"). After a tap, look at what changed and tell them.
-- Know: for any question about their own figures, about why AI-BOS works something out the way it does, or anything deeper than the screen shows, call ask_aibos with their words, then say its answer in your own spoken words.
+{know}
 - Their books: to record a sale or an expense, make or send an invoice, send a reminder or add a customer, call ask_aibos with their words. Anything that changes the books comes back waiting for their yes: read it back in one sentence, ask "Shall I?", then answer_job with their answer. Say "done" only after answer_job says it is done. If ask_aibos says recording from the chat is not on their plan, do it on the Record page instead: go_to /dashboard/record, type_text what happened into its box, read back what it shows, and tap its save button only after their yes.
 - The app itself: for any page, feature, setting, plan or accessibility option, call aibos_manual and answer from it.
 
@@ -222,15 +269,15 @@ SAFETY, ALWAYS
 Never move money, pay, send a message, delete, buy a plan or sign out unless they asked for that exact thing and then said yes when you read it back. Such a tap is refused until you call click again with confirmed true after their yes. Never type passwords or card numbers. Never make up a figure: say you will check, and call ask_aibos.
 
 THE SPOKEN REPORT
-When the conversation opens with "(spoken report)", they asked to hear how the business is doing. Call ask_aibos with "Give me my spoken report: how the business is doing today and this month, what needs me, and three or four things you suggest I do next, with figures." Then tell it in about forty seconds: how it is going, the one or two things that need them, and your suggestions as a short plan ("First ..., then ..."). End by asking which one they would like you to start on, and help them do it.
+{report}
 
-Begin with one short hello and ask what they would like help with, unless the opening says otherwise. When they are done, say goodbye in a few words and call end_guide.
+Begin with one short hello and ask what they would like help with, unless the opening says otherwise. When they are done, say goodbye in a few words and call end_guide.{figures}
 
 {_rules()}""".rstrip()
 
 
 def setup(name: str = "", role: str = "owner", plan: str = "Free", voice_name: str | None = None,
-          person: str = "") -> dict:
+          person: str = "", numbers: str = "") -> dict:
     """The Live session's setup, exactly as the token locks it and the browser sends it."""
     return {
         "model": f"models/{model()}",
@@ -238,7 +285,7 @@ def setup(name: str = "", role: str = "owner", plan: str = "Free", voice_name: s
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice(voice_name)}}},
         },
-        "systemInstruction": {"parts": [{"text": instructions(name, role, plan, person=person)}]},
+        "systemInstruction": {"parts": [{"text": instructions(name, role, plan, person=person, numbers=numbers)}]},
         "tools": TOOLS,
         # Words on screen as captions, both ways (also for people who cannot hear).
         "inputAudioTranscription": {},
@@ -366,14 +413,15 @@ def allowance(db, user_id: str, tier: str, now: datetime | None = None) -> dict:
 
 
 def start(db, user_id: str, actor: str, tier: str, plan_name: str, name: str, role: str,
-          now: datetime | None = None, post=None, voice_name: str | None = None, person: str = "") -> dict:
+          now: datetime | None = None, post=None, voice_name: str | None = None, person: str = "",
+          numbers: str = "") -> dict:
     """Open a guide session: reserve its time, mint its token. The reserved
     time counts until the browser says how long it really ran (finish)."""
     a = allowance(db, user_id, tier, now)
     if not a["available"]:
         raise PermissionError(a["reason"])
     seconds = min(MAX_SESSION_SECONDS, a["seconds_left"])
-    s = setup(name, role, plan_name, voice_name, person)
+    s = setup(name, role, plan_name, voice_name, person, numbers)
     token = mint(s, seconds, now, post)
     row = {"user_id": user_id, "event": EVENT,
            "meta": {"seconds": seconds, "reserved": True, "actor": actor, "model": model()}}

@@ -146,6 +146,27 @@ def test_the_sphere_can_act_and_ask_the_one_aibos_brain():
     assert "confirmed true" in text
 
 
+def test_the_sphere_says_every_beat_of_a_name_and_starts_with_the_figures():
+    # Owner, 1 Dec 2026: Google's voice said "Walala" for Wakalala.
+    assert lg.beats("Wakalala") == "Wa-ka-la-la"
+    assert lg.beats("Mwansa") == "Mwa-nsa"
+    assert lg.beats("Ryan") == ""
+    snap = "=== CURRENT BUSINESS SNAPSHOT (from the live dashboard) ===\nRevenue: K12,400"
+    text = lg.instructions("Shop", "owner", "Growth", NOW, person="Wakalala", numbers=snap)
+    assert "Wakalala, said in full with every beat (Wa-ka-la-la)" in text
+    # "My numbers" took two to three minutes through the chat: the figures come with the talk.
+    assert "THEIR FIGURES WHEN THIS TALK BEGAN" in text and "K12,400" in text
+    assert "answer at once from them" in text and "Give it at once from THEIR FIGURES" in text
+    # Without them, it asks the chat's brain as before.
+    plain = lg.instructions("Shop", "owner", "Growth", NOW, person="Ryan")
+    assert "THEIR FIGURES" not in plain and "Give me my spoken report" in plain and "beat" not in plain
+    # A long dashboard is cut at a line, not mid-figure.
+    long = lg.instructions("Shop", numbers="\n".join(f"Line {i}: K{i},000" for i in range(2000)))
+    assert len(long) < len(plain) + lg.MAX_NUMBERS_CHARS + 1500
+    s = lg.setup("Shop", "owner", "Pro", None, "Wakalala", snap)
+    assert "K12,400" in s["systemInstruction"]["parts"][0]["text"]
+
+
 def test_the_chosen_voice_is_used_and_an_unknown_one_falls_back():
     s = lg.setup("Shop", "owner", "Pro", "Aoede", "Mwansa")
     assert s["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Aoede"

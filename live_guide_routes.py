@@ -70,10 +70,19 @@ def live_session(body: Dict[str, Any] = Body(default={}),
     prefs = assistant_prefs.get(db, ctx.actor)
     person = body.get("person") if isinstance(body.get("person"), str) else ""
     person = " ".join(person.split())[:40]
+    # The dashboard the chat would be sent (`context`), read the chat's own
+    # way, so "my numbers" is answered at once instead of through the chat.
+    numbers = ""
+    if isinstance(body.get("context"), dict):
+        try:
+            from main import _context_to_text
+            numbers = _context_to_text(body["context"])
+        except Exception as e:  # noqa: BLE001 — the talk still starts; ask_aibos has the figures
+            log.warning("[live_guide] the dashboard could not be read: %s", e)
     try:
         return {"ok": True, **lg.start(db, ctx.tenant, ctx.actor, tier, _PLAN.get(tier, "Free"),
                                        _name(db, ctx.tenant), ctx.role or "owner",
-                                       voice_name=prefs.get("voice"), person=person)}
+                                       voice_name=prefs.get("voice"), person=person, numbers=numbers)}
     except PermissionError as e:
         raise HTTPException(status_code=402, detail={"code": "live_unavailable", "message": str(e)})
     except RuntimeError as e:
