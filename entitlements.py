@@ -388,6 +388,23 @@ def chat_taster(db, user_id: str, limit: int = CHAT_TASTER_PER_DAY,
         return False, 0
 
 
+def chat_taster_used(db, user_id: str) -> int | None:
+    """Free questions already used today (the count chat_taster keeps), without
+    using one. None when it cannot be read."""
+    if db is None or not user_id:
+        return None
+    try:
+        from datetime import datetime, timezone
+        day_start = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00+00:00")
+        res = (db.table("usage_events").select("id", count="exact", head=True)
+               .eq("user_id", user_id).eq("event", "chat_taster")
+               .gte("created_at", day_start).execute())
+        return int(getattr(res, "count", None) or 0)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[entitlements] chat taster count failed for %s: %s", user_id, e)
+        return None
+
+
 def paying_account(user_id: str, acting_as: str | None = None) -> str:
     """The account whose PLAN applies to this caller.
 

@@ -39,6 +39,7 @@ import billing as billing_api
 from db import get_db, supabase_enabled, db_health, schema_health, missing_schema
 from auth import require_user
 import entitlements
+import ai_questions
 import nervous_system as nervous
 import digital_twin as twin
 import ingestion
@@ -1651,7 +1652,6 @@ def _charge_ai_question(user_id: str, x_acting_as: Optional[str], qid: Optional[
     """
     try:
         entitlements.require_feature_for_caller(user_id, "ai_chat", x_acting_as)
-        return None
     except HTTPException as gate:
         # Counted against the BUSINESS, not the person: three free questions a
         # day is an allowance for the account, and inviting staff must not
@@ -1670,7 +1670,37 @@ def _charge_ai_question(user_id: str, x_acting_as: Optional[str], qid: Optional[
                            "questions for today — they reset overnight. Pro makes them unlimited.",
                 ) from gate
             raise gate
+        _note_ai_question(user_id, x_acting_as, qid)
         return entitlements.CHAT_TASTER_PER_DAY - used
+    _note_ai_question(user_id, x_acting_as, qid)
+    return None
+
+
+def _note_ai_question(user_id: str, x_acting_as: Optional[str], qid: Optional[str]) -> None:
+    """Count the question in the day's shared allowance (ai_questions.py). Never raises."""
+    try:
+        ai_questions.note(get_db(), entitlements.paying_account(user_id, x_acting_as), qid)
+    except Exception as e:  # noqa: BLE001 — a count must never stop the answer
+        logger.warning("ai question not counted: %s", e)
+
+
+@app.get("/ai/questions-left")
+def ai_questions_left(user_id: str = Depends(rate_limit.limiter("ai_left", 60, 60)),
+                      x_acting_as: Optional[str] = Header(default=None)):
+    """AI questions left today: across everyone on AI-BOS (the shared daily
+    allowance, ai_questions.py) and, for an account without the paid chat, its
+    own free ones. The ring in the chat and beside the talking sphere reads it.
+    Counts only: it never asks the AI."""
+    db = get_db()
+    out = ai_questions.questions_left(db)
+    own = None
+    try:
+        entitlements.require_feature_for_caller(user_id, "ai_chat", x_acting_as)
+    except HTTPException:
+        used = entitlements.chat_taster_used(db, entitlements.paying_account(user_id, x_acting_as))
+        own = max(0, entitlements.CHAT_TASTER_PER_DAY - used) if used is not None else 0
+    return {"ok": True, **out, "own_left": own,
+            "own_per_day": entitlements.CHAT_TASTER_PER_DAY if own is not None else None}
 
 
 _STUDIO_FORMULA_MAX = 500
