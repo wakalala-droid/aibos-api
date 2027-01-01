@@ -390,7 +390,7 @@ def prepare(db, tenant: str, biz: str | None, kind: str, args: dict,
     if kind == "confirm_entry":
         ev = _pending_entry(db, tenant, args.get("event_id"))
         p = ev.get("payload") or {}
-        on = _parse_day(str(ev.get("occurred_at") or "")[:10])
+        on = _parse_day(twin.day_key(ev.get("occurred_at")))
         return {"args": {"event_id": ev["id"], "event_type": ev.get("event_type"),
                          "amount": _num(p.get("amount")) or 0.0},
                 "said": "Confirm " + _entry_words(ev.get("event_type"), p, on)}

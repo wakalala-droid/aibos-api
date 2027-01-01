@@ -10,6 +10,7 @@ record), so a bookkeeper can reconcile in their own tools. Pure CSV building
 import csv
 import io
 
+import digital_twin as twin
 from digital_twin import cash_direction
 
 
@@ -61,7 +62,7 @@ def events_csv(events: list) -> str:
         p = e.get("payload") or {}
         et = e.get("event_type")
         w.writerow([
-            str(e.get("occurred_at") or "")[:10], et, e.get("status"),
+            twin.day_key(e.get("occurred_at")), et, e.get("status"),
             f"{_num(p.get('amount')):.2f}", _direction(et, p),
             _cell(p.get("customer")), _cell(p.get("supplier")), _cell(p.get("category")),
             _cell(p.get("payment_method")), _cell(p.get("note")),

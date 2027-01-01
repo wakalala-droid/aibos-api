@@ -39,6 +39,10 @@ EDITABLE = ("kind", "title", "notes", "location", "with_whom", "amount",
 MAX_HORIZON_DAYS = 366
 MAX_OCCURRENCES = 120
 
+# Lusaka is UTC+2 all year. The day of the month is the owner's day: something
+# at 01:00 on the 1st is still the last day of the month before in UTC.
+LOCAL = timezone(timedelta(hours=2))
+
 # remind_minutes_before: unset = at the time, REMIND_OFF = no reminder. At
 # most a week ahead (the reminder job reads that far forward).
 REMIND_OFF = -1
@@ -76,6 +80,8 @@ def validate_recurrence(rec) -> dict | None:
     if not 1 <= interval <= 12:
         raise ValueError("recurrence.interval must be between 1 and 12.")
     out: dict = {"freq": freq, "interval": interval}
+    if freq == "monthly" and str(rec.get("day") or "").isdigit() and 1 <= int(rec["day"]) <= 31:
+        out["day"] = int(rec["day"])
     if rec.get("until"):
         if parse_ts(rec["until"]) is None:
             raise ValueError("recurrence.until must be an ISO date.")
@@ -85,11 +91,29 @@ def validate_recurrence(rec) -> dict | None:
 
 def _add_months(dt: datetime, months: int, anchor_day: int) -> datetime:
     """Step months forward keeping the anchor day-of-month, clamped (31st → 30/28)."""
+    dt = dt.astimezone(LOCAL)
     total = dt.year * 12 + (dt.month - 1) + months
     year, month = divmod(total, 12)
     month += 1
     day = min(anchor_day, calendar.monthrange(year, month)[1])
-    return dt.replace(year=year, month=month, day=day)
+    return dt.replace(year=year, month=month, day=day).astimezone(timezone.utc)
+
+
+def anchor_day_of(start: datetime, rec: dict | None) -> int:
+    """The day of the month a monthly item stands on.
+
+    Its start date says so, except once it has been cut short by a short month:
+    rent on the 31st, ticked off for January, stands on 28 February, and without
+    the day kept on the rule every month after it came on the 28th too. The kept
+    day counts only while the item stands on the last day of its month, so
+    moving it to another day by hand still moves it."""
+    try:
+        kept = int((rec or {}).get("day") or 0)
+    except (TypeError, ValueError):
+        kept = 0
+    start = start.astimezone(LOCAL)
+    last = calendar.monthrange(start.year, start.month)[1]
+    return kept if start.day == last and start.day < kept <= 31 else start.day
 
 
 def next_occurrence(current: datetime, rec: dict, anchor_day: int | None = None) -> datetime:
@@ -99,7 +123,7 @@ def next_occurrence(current: datetime, rec: dict, anchor_day: int | None = None)
         return current + timedelta(days=interval)
     if freq == "weekly":
         return current + timedelta(weeks=interval)
-    return _add_months(current, interval, anchor_day or current.day)
+    return _add_months(current, interval, anchor_day or anchor_day_of(current, rec))
 
 
 def expand_occurrences(item: dict, range_start: datetime, range_end: datetime,
@@ -121,17 +145,52 @@ def expand_occurrences(item: dict, range_start: datetime, range_end: datetime,
         # An `until` date means "through that whole day".
         until = until.replace(hour=23, minute=59, second=59)
     horizon = min(range_end, range_start + timedelta(days=MAX_HORIZON_DAYS))
-    anchor_day = start.day
+    freq, interval = rec["freq"], int(rec.get("interval", 1))
+    anchor_day = anchor_day_of(start, rec)
 
-    out, cur, hops = [], start, 0
-    while cur <= horizon and len(out) < cap and hops < 1000:
-        if until and cur > until:
+    # Straight to the first occurrence in range: counting every one since the
+    # start ran out of hops on an old daily item and showed it no dates at all.
+    k = 0
+    if range_start > start:
+        if freq == "monthly":
+            gone = (range_start.year - start.year) * 12 + range_start.month - start.month
+            k = max(0, gone // interval - 1)
+        else:
+            k = (range_start - start) // timedelta(days=interval * (7 if freq == "weekly" else 1))
+
+    out = []
+    while len(out) < cap:
+        if freq == "monthly":
+            cur = _add_months(start, k * interval, anchor_day) if k else start
+        else:
+            cur = start + timedelta(days=k * interval * (7 if freq == "weekly" else 1))
+        if cur > horizon or (until and cur > until):
             break
         if cur >= range_start:
             out.append(cur)
-        cur = next_occurrence(cur, rec, anchor_day)
-        hops += 1
+        k += 1
     return out
+
+
+def open_occurrences(item: dict, now: datetime, range_end: datetime) -> list:
+    """Every date a scheduled item still stands on, for the Schedule page: the
+    ones gone by and not ticked off, then the ones ahead. Pure.
+
+    Past and future are counted apart. In one count, a daily reminder nobody
+    ticked off filled the whole list with days gone by, and after 120 of them
+    nothing ahead showed: not on the page, not to the AI, not in the cash plan."""
+    start = parse_ts(item.get("starts_at"))
+    if start is None:
+        return []
+    if not item.get("recurrence"):
+        return [start] if start <= range_end else []
+    ahead = expand_occurrences(item, max(now, start), range_end)
+    if start >= now:
+        return ahead
+    past = [o for o in expand_occurrences(item, max(start, now - timedelta(days=MAX_HORIZON_DAYS)), now,
+                                          cap=MAX_HORIZON_DAYS + 2) if o < now]
+    # The one waiting longest leads, as it always has: it is what Done ticks off.
+    return [start] + [o for o in past if o > start][-(MAX_OCCURRENCES - 1):] + ahead
 
 
 # ── Validation / cleaning ────────────────────────────────────────────────────────
@@ -208,9 +267,8 @@ def list_items(db, user_id: str, horizon_days: int = 60, limit: int = 500,
                business_id: str | None = None) -> list:
     """
     Active + recently finished items, each annotated with `next_occurrences`
-    (ISO strings, every hit within [now − 14d overdue window, now + horizon],
-    capped at MAX_OCCURRENCES — the month grid needs the full set, the agenda
-    reads the head).
+    (ISO strings: see open_occurrences — the month grid needs the full set, the
+    agenda reads the head).
     """
     q = db.table("schedule_items").select("*").eq("user_id", user_id)
     if business_id is not None:                       # multi-business (audit #16)
@@ -232,7 +290,7 @@ def list_items(db, user_id: str, horizon_days: int = 60, limit: int = 500,
             row["next_occurrences"] = []
             out.append(row)
             continue
-        occ = expand_occurrences(row, min(range_start, parse_ts(row["starts_at"]) or range_start), range_end)
+        occ = open_occurrences(row, now, range_end)
         row["next_occurrences"] = [o.isoformat() for o in occ]
         out.append(row)
     return out
@@ -286,7 +344,8 @@ def set_status(db, user_id: str, item_id: str, status: str,
     rec = item.get("recurrence")
     if rec and status in ("done", "missed"):
         start = parse_ts(item["starts_at"])
-        nxt = next_occurrence(start, rec, start.day)
+        anchor = anchor_day_of(start, rec)
+        nxt = next_occurrence(start, rec, anchor)
         until = parse_ts(rec.get("until"))
         exhausted = until is not None and nxt > until.replace(hour=23, minute=59, second=59)
         if not exhausted:
@@ -311,6 +370,8 @@ def set_status(db, user_id: str, item_id: str, status: str,
             child_row = (getattr(ins, "data", None) or [child])[0]
 
             patch: dict = {"starts_at": nxt.isoformat()}
+            if rec.get("freq") == "monthly" and nxt.astimezone(LOCAL).day < anchor and rec.get("day") != anchor:
+                patch["recurrence"] = {**rec, "day": anchor}    # the 31st, cut short by a short month
             end = parse_ts(item.get("ends_at"))
             if end and start:
                 patch["ends_at"] = (nxt + (end - start)).isoformat()

@@ -19,7 +19,7 @@ them — "auto, no headache, no hard math". A budget change is a one-line edit t
 ships to every tenant on deploy; each payslip snapshots the amounts it computed,
 so past runs stay truthful after a rate change (a replayable history).
 
-── Verified statutory rules (2026 charge year, effective 2026-01-01) ─────────────
+── Verified statutory rules ───────────────────────────────────────────────────
   Gross pay = basic pay + every cash allowance (housing, transport, uniform,
   overtime, bonus, leave pay). ZRA taxes all of it unless a law exempts it, and
   NAPSA counts all of it.
@@ -32,6 +32,10 @@ so past runs stay truthful after a rate change (a replayable history).
      (annual: K61,200 / K85,200 / K110,400). The 2026 Budget Speech left PAYE
      unchanged from 2025, and PwC's Zambia summary (reviewed 24 July 2026)
      gives exactly these bands for the 2026 charge year.
+     From 1 January 2027 the 37% band stops at K37,000 a month (K444,000 a
+     year) and pay above it is taxed at 39.5%: Income Tax (Amendment) Act
+     No. 81 of 2026, s.12(a), assented 30 December 2026, read on
+     parliament.gov.zm on 1 January 2027. The lower bands did not change.
      NAPSA is NOT taken off first. ZRA, Employer's Guide to PAYE, section 3.2:
      "Effective 1st January 2018, it is no longer necessary to deduct the
      allowable pension contribution before arriving at chargeable/taxable pay.
@@ -45,6 +49,9 @@ so past runs stay truthful after a rate change (a replayable history).
   NAPSA: 5% employee + 5% employer of GROSS earnings, monthly ceiling K37,236
          → max K1,861.80 each, K3,723.60 together (2025: K34,164 → K1,708.20).
          The ceiling is four times National Average Earnings (K9,309 in 2026).
+         NAPSA announces each year's ceiling in its own notice. The 2027 one was
+         not out on 1 January 2027, so 2027 pay uses 2026's and rates_note()
+         says so until it is added (napsa_ceiling_confirmed).
          Contributions stop at the normal retirement age of 60 (an employee
          marked napsa_exempt pays none and the employer pays none for them).
          National Pension Scheme Act 2026: the rate stays 10%, shared equally.
@@ -163,6 +170,32 @@ log = logging.getLogger("aibos.payroll")
 STATUTORY: dict[str, list[dict]] = {
     "ZMW": [
         {
+            # Income Tax (Amendment) Act No. 81 of 2026, s.12(a), in force from
+            # 1 January 2027: K110,400 to K444,000 a year at 37%, above it 39.5%.
+            "effective_from": "2027-01-01",
+            "currency": "ZMW",
+            "paye_bands": [
+                (5100.0,  0.0),
+                (7100.0,  0.20),
+                (9200.0,  0.30),
+                (37000.0, 0.37),
+                (None,    0.395),
+            ],
+            "napsa_rate": 0.05,
+            # 2026's ceiling, carried until NAPSA's 2027 notice is out. When it
+            # is: put the new figure here and drop napsa_ceiling_confirmed.
+            "napsa_ceiling": 37236.0,
+            "napsa_ceiling_confirmed": False,
+            "nhima_rate": 0.01,
+            "napsa_deductible_for_paye": False,
+            "sdl_rate": 0.005,
+            "sdl_turnover_threshold": 800000.0,
+            "napsa_retirement_age": 60,
+            "source": "Income Tax (Amendment) Act No. 81 of 2026: PAYE on gross pay with the new 39.5% "
+                      "band above K37,000 a month; NAPSA 5%+5% of gross on 2026's ceiling of K37,236 "
+                      "until NAPSA announces 2027's; NHIMA 1%+1% of basic; Skills Development Levy 0.5%.",
+        },
+        {
             "effective_from": "2026-01-01",
             "currency": "ZMW",
             # (upper_bound, rate) per band; upper_bound None = top open band.
@@ -207,10 +240,10 @@ STATUTORY: dict[str, list[dict]] = {
     ],
 }
 
-# The last charge year whose rates were checked against ZRA, NAPSA and NHIMA.
+# The last charge year whose PAYE was checked against the law in force.
 # A pay date in a later year still uses the newest set, and says so loudly
 # (rates_note) until someone checks the new year's Budget and adds its set.
-RATES_VERIFIED_THROUGH = 2026
+RATES_VERIFIED_THROUGH = 2027
 
 EMPLOYMENT_TYPES = ("permanent", "contract", "casual")
 EMP_STATUSES = ("active", "left")
@@ -780,6 +813,10 @@ def rules_for_ai(on_date=None) -> str:
     return (
         f"Zambian payroll rules AI-BOS applies ({r.get('effective_from', '')[:4]} rates, checked against "
         "ZRA, NAPSA and NHIMA). State exactly these when asked; never other rates. "
+        + ("" if r.get("napsa_ceiling_confirmed", True) else
+           f"NAPSA has not announced its {r.get('effective_from', '')[:4]} ceiling yet: the one below is last "
+           "year's, so say that when asked about the ceiling. ")
+        +
         f"PAYE is on gross pay, every cash allowance included, monthly: {', '.join(parts)}. "
         "NAPSA is NOT taken off before PAYE (ZRA stopped that on 1 January 2018). "
         f"NAPSA is {r.get('napsa_rate', 0) * 100:g}% from the employee plus {r.get('napsa_rate', 0) * 100:g}% "
@@ -821,10 +858,17 @@ def rules_for_ai(on_date=None) -> str:
 
 
 def rates_note(on_date=None) -> str | None:
-    """A warning when a pay date is in a year whose rates nobody has checked."""
+    """A warning when a pay date is in a year whose rates nobody has checked,
+    or whose NAPSA ceiling has not been announced yet."""
     d = parse_date(on_date) or date.today()
     if d.year <= RATES_VERIFIED_THROUGH:
-        return None
+        rates = current_rates(d) or {}
+        if rates.get("napsa_ceiling_confirmed", True):
+            return None
+        ceiling = _num(rates.get("napsa_ceiling"))
+        return (f"PAYE is on the {d.year} law. NAPSA has not announced its {d.year} ceiling yet, so NAPSA "
+                f"here stops at last year's K{ceiling:,.0f} a month. Anyone paid less than that is not "
+                "affected. Check NAPSA's notice before paying anyone who earns more.")
     return (f"AI-BOS has not yet checked the {d.year} PAYE, NAPSA and NHIMA rates against ZRA, "
             f"NAPSA and NHIMA. These figures use the {RATES_VERIFIED_THROUGH} rates. Check the "
             f"{d.year} Budget and NAPSA's ceiling notice before paying.")
@@ -2538,6 +2582,8 @@ def public_rates(rates: dict | None) -> dict | None:
         "sdl_rate": rates.get("sdl_rate"),
         "sdl_turnover_threshold": rates.get("sdl_turnover_threshold"),
         "napsa_retirement_age": rates.get("napsa_retirement_age"),
+        "paye_top_rate": (rates.get("paye_bands") or [(None, None)])[-1][1],
+        "napsa_ceiling_confirmed": rates.get("napsa_ceiling_confirmed", True),
         "verified_through": RATES_VERIFIED_THROUGH,
         "source": rates.get("source"),
     }

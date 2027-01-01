@@ -14,12 +14,16 @@ Dates and uploads (September 2026 audit).
 import base64
 import io
 import json
+from datetime import date
 
+import openpyxl
 import pandas as pd
 
 import cabinet_store
 import ingestion
 import main
+import nervous_system
+import sheetscan
 
 
 def test_year_first_dates_are_never_read_day_first():
@@ -163,6 +167,83 @@ def test_a_csv_imports_every_row_and_a_repeat_is_caught():
     finally:
         main.get_db = real_get_db
         main.app.dependency_overrides.clear()
+
+
+# ── Dates with no year, and dates nobody could read (1 January 2027) ─────────
+
+NEW_YEAR = date(2027, 1, 1)
+
+
+def _sheet(rows, title="Sheet1"):
+    wb = openpyxl.Workbook()
+    wb.active.title = title
+    for r in rows:
+        wb.active.append(r)
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def _dates(rows, title="Sheet1"):
+    """Where each line of a sheet would be booked: (date or None, confidence)."""
+    table = sheetscan.scan(_sheet(rows, title), "book.xlsx")["tables"][0]
+    mapping = ingestion.suggest_mapping(table["columns"], table["rows"])
+    evs = [main._row_to_event(r, mapping, {"event_type": "Expense", "confidence": 0.9}, "ZMW", table)
+           for r in table["rows"]]
+    return [(e.occurred_at[:10] if e.occurred_at else None, e.confidence, e.payload["note"]) for e in evs]
+
+
+def test_a_date_without_a_year_is_the_last_one_that_happened():
+    dwy = lambda d, m: str(sheetscan.date_without_year(d, m, today=NEW_YEAR))
+    assert dwy(15, 12) == "2026-12-15" and dwy(1, 1) == "2027-01-01" and dwy(5, 1) == "2026-01-05"
+    assert dwy(29, 2) == "2024-02-29"                                  # the last 29 February there was
+    assert str(sheetscan.date_without_year(15, 12, year=2025, today=NEW_YEAR)) == "2025-12-15"
+    for text in ("15 Dec", "15-Dec", "15/12", "15th December", "Tue 15 Dec", "15th of December"):
+        assert sheetscan.day_month(text) == (15, 12), text
+    for text in ("3 marbles", "5 mayonnaise", "Dec 26", "45/12", "31/2", "Dec", "", None, 15.12):
+        assert sheetscan.day_month(text) is None, text
+    assert ingestion._parse_date("13:30") is None                       # a time is not today's date
+
+
+def test_every_usual_way_of_writing_a_date_books_on_its_own_day():
+    for a, b in (("15/12/2026", "3/11/2026"), ("15 Dec 2026", "3 Nov 2026"), ("15-Dec-26", "3-Nov-26"),
+                 ("15.12.2026", "3.11.2026"), ("15th December 2026", "3rd Nov 2026"),
+                 ("15 Dec", "3 Nov"), ("15/12", "3/11"), ("Tue 15 Dec", "Tue 3 Nov"), ("15th December", "3rd Nov")):
+        got = _dates([["Txn Date", "Details", "Amount"], [a, "Diesel", 100], [b, "Airtime", 50]], "Book 2026")
+        assert [g[0] for g in got] == ["2026-12-15", "2026-11-03"], (a, got)
+        assert all(g[1] == 0.9 for g in got)
+
+
+def test_a_date_nobody_can_read_waits_for_the_owner():
+    got = _dates([["Date", "Details", "Amount"], ["TBC", "Diesel", 100], ["15/12/2026", "Airtime", 50],
+                  ["16/12/2026", "Bread", 20]])
+    assert got[0][0] is None and got[0][1] == ingestion.UNDATED_CONFIDENCE
+    assert got[0][2].startswith("No date on this line") and "Diesel" in got[0][2]
+    assert [g[0] for g in got[1:]] == ["2026-12-15", "2026-12-16"]
+    events, errors = ingestion.rows_to_events([{"D": "soon", "A": 10}, {"D": "2026-12-15", "A": 10}],
+                                              {"date": "D", "amount": "A"}, {"event_type": "Sale"})
+    assert not errors and events[0].occurred_at is None and 'Date not read ("soon")' in events[0].payload["note"]
+    assert nervous_system.decide_status(events[0], 0.5) == "pending"
+    assert events[1].confidence == 1.0
+
+
+def test_a_year_of_months_is_never_a_year_still_to_come():
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    full = [(c, True) for c in range(12)]
+    got = sheetscan._month_years(months, full, today=NEW_YEAR)
+    assert got[0] == "2026-01-01" and got[11] == "2026-12-01"           # all of it last year
+    only_jan = sheetscan._month_years(months, [(c, c == 0) for c in range(12)], today=NEW_YEAR)
+    assert only_jan[0] == "2027-01-01"                                  # this January, the rest still blank
+    assert sheetscan._month_years(months, full, hint=2025, today=NEW_YEAR)[11] == "2025-12-01"
+    # A July to June year turns over in the middle of the page.
+    year = months[6:] + months[:6]
+    got = sheetscan._month_years(year, full, today=date(2027, 7, 10))
+    assert got[0] == "2026-07-01" and got[5] == "2026-12-01" and got[6] == "2027-01-01" and got[11] == "2027-06-01"
+    # A heading that does say its year settles the others.
+    got = sheetscan._month_years(["Nov-25", "Dec", "Jan", "Feb"], [(c, True) for c in range(4)], today=NEW_YEAR)
+    assert got == {1: "2025-12-01", 2: "2026-01-01", 3: "2026-02-01"}
+    titled = _dates([["Costs 2025"], ["Name"] + months, ["Rent"] + [500] * 12, ["Fuel"] + [90] * 12])
+    assert titled[0][0] == "2025-01-01" and titled[11][0] == "2025-12-01"
 
 
 def test_a_nan_anywhere_in_a_response_becomes_null():

@@ -19,7 +19,7 @@ Designed-for, deferred (need a vision model — see VISION ADAPTER seam):
 import re
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs
 from typing import Callable
 
@@ -356,10 +356,25 @@ def infer_type(value: str, default: str) -> str:
 
 
 _ISO_DATE = re.compile(r"^\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
+# A time of day and nothing else. pandas reads "13:30" as today at 13:30.
+_ONLY_A_TIME = re.compile(r"^\s*\d{1,2}[:h.]\d{2}(?::\d{2})?\s*(?:[ap]\.?m\.?|hrs?)?\s*$", re.I)
 
 # Excel stores a date as the number of days since 30 Dec 1899. A cell that was
 # never formatted as a date arrives as that bare number.
 _EXCEL_EPOCH = datetime(1899, 12, 30, tzinfo=timezone.utc)
+_LUSAKA = timezone(timedelta(hours=2))      # all year
+
+
+def _stamp(dt: datetime) -> str:
+    """A date from a file as it is stored, in UTC. A day with no time is that
+    day. A day WITH a time is the clock on the owner's wall (a till's export
+    says 23:40, and means 23:40 in Lusaka), not a time in London: read as UTC
+    it stood two hours late, in the next day and, at a month's end, the next
+    month."""
+    if dt.tzinfo is None:
+        midnight = (dt.hour, dt.minute, dt.second, dt.microsecond) == (0, 0, 0, 0)
+        dt = dt.replace(tzinfo=timezone.utc if midnight else _LUSAKA)
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 def _parse_date(value) -> str | None:
@@ -381,20 +396,24 @@ def _parse_date(value) -> str | None:
             # A plausible Excel serial (1955..2119); anything else is not a date.
             if not 20000 <= float(value) <= 80000:
                 return None
-            from datetime import timedelta
-            return (_EXCEL_EPOCH + timedelta(days=float(value))).isoformat()
+            return _stamp((_EXCEL_EPOCH + timedelta(days=float(value))).replace(tzinfo=None))
         else:
             text = str(value).strip()
             if re.fullmatch(r"\d{5}(\.\d+)?", text):
                 return _parse_date(float(text))
+            if _ONLY_A_TIME.match(text) and not re.fullmatch(r"\d{1,2}\.\d{2}", text):
+                return None
+            # "15 Dec", "15/12", "Tue 15 Dec": the latest one that has happened.
+            dm = sheetscan.day_month(text)
+            if dm:
+                when = sheetscan.date_without_year(*dm)
+                return f"{when.isoformat()}T00:00:00+00:00" if when else None
             ts = pd.to_datetime(text, errors="coerce",
                                 dayfirst=not _ISO_DATE.match(text))
             if pd.isna(ts):
                 return None
             dt = ts.to_pydatetime()
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).isoformat()
+        return _stamp(dt)
     except Exception:  # noqa: BLE001
         return None
 
@@ -405,6 +424,19 @@ _COUNTERPARTY_KEY = {
     "Purchase": "supplier", "SupplierPayment": "supplier", "InventoryReceipt": "supplier",
     "Salary": "employee",
 }
+
+
+# A line whose date could not be read waits for the owner (nervous_system only
+# confirms from 0.99 up). It used to be booked under today without a word.
+UNDATED_CONFIDENCE = 0.5
+
+
+def undated_note(raw, note=None) -> str:
+    """The entry's note, opening with why its date needs looking at."""
+    text = str(raw).strip()[:40] if raw not in (None, "") else ""
+    why = (f'Date not read ("{text}"), so this is under the day it was imported. Check the date.' if text
+           else "No date on this line, so it is under the day it was imported. Check the date.")
+    return f"{why} {note or ''}".strip()[:300]
 
 
 def rows_to_events(rows: list[dict], mapping: dict, defaults: dict | None = None) -> tuple[list, list]:
@@ -462,6 +494,9 @@ def rows_to_events(rows: list[dict], mapping: dict, defaults: dict | None = None
                 payload["category"] = "general"  # Expense requires a category
 
             occurred = _parse_date(cell(row, "date"))
+            undated = bool(mapping.get("date")) and occurred is None
+            if undated:
+                payload["note"] = undated_note(cell(row, "date"), payload.get("note"))
 
             ev = EventIn(
                 event_type=etype,
@@ -471,7 +506,9 @@ def rows_to_events(rows: list[dict], mapping: dict, defaults: dict | None = None
                 # Reviewed in the import preview, except a negative line turned
                 # into a refund here: that was AI-BOS's reading, so it waits for
                 # the owner to confirm it (SAFEGUARD 0.4).
-                confidence=0.7 if reversal else 1.0,
+                # So does a line whose date could not be read: it is under
+                # today's date only until they put the right one.
+                confidence=UNDATED_CONFIDENCE if undated else 0.7 if reversal else 1.0,
             )
             nervous.validate(ev)          # fail fast so the row reports a clear error
             events.append(ev)
@@ -502,9 +539,11 @@ def _profile(rows: list, column: str) -> dict:
     vals = [v for v in vals if v is not None and str(v).strip() != ""]
     if not vals:
         return {"n": 0, "date": 0.0, "num": 0.0, "text": 0.0, "distinct": 0, "sequential": False}
-    dates = sum(1 for v in vals if sheetscan.is_date_like(v))
+    said = sheetscan._says_date(column)
+    dated = [v for v in vals if sheetscan.reads_as_date(v, numeric=said)]
+    dates = len(dated)
     nums = sum(1 for v in vals if sheetscan.is_number(v))
-    texts = len(vals) - nums - sum(1 for v in vals if sheetscan.is_date_like(v) and not sheetscan.is_number(v))
+    texts = len(vals) - nums - sum(1 for v in dated if not sheetscan.is_number(v))
     numbers = [sheetscan.to_number(v) for v in vals if sheetscan.is_number(v)]
     numbers = [n for n in numbers if n is not None]
     # 1, 2, 3, 4 … is a line number, never a money figure.

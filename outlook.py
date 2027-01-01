@@ -16,6 +16,7 @@ Pure, no I/O: the route reads the twin's months and the sales entries.
 import calendar
 from datetime import datetime, timezone
 
+import digital_twin as twin
 import forecast_engine as fe
 
 AHEAD = 3            # months after this one
@@ -36,7 +37,7 @@ def daily_sales(events: list) -> dict:
     for ev in events or []:
         if ev.get("event_type") != "Sale" or ev.get("status") not in (None, "confirmed"):
             continue
-        day = str(ev.get("occurred_at") or "")[:10]
+        day = twin.day_key(ev.get("occurred_at"))
         if len(day) == 10:
             out[day] = out.get(day, 0.0) + _num((ev.get("payload") or {}).get("amount"))
     return out
@@ -66,7 +67,7 @@ def daily_costs(events: list) -> dict:
             sign = -1.0
         else:
             sign = 1.0
-        day = str(ev.get("occurred_at") or "")[:10]
+        day = twin.day_key(ev.get("occurred_at"))
         if len(day) == 10:
             out[day] = out.get(day, 0.0) + sign * _num(p.get("amount"))
     return out

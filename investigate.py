@@ -18,6 +18,7 @@ them. Offline-tested in test_investigate.py.
 import logging
 from collections import defaultdict
 
+import digital_twin as twin
 from digital_twin import cash_direction
 
 log = logging.getLogger("aibos.investigate")
@@ -41,8 +42,7 @@ def _num(v, d=0.0):
 
 
 def _month(ev) -> str:
-    s = str(ev.get("occurred_at") or "")
-    return s[:7] if len(s) >= 7 and s[4] == "-" else "unknown"
+    return twin._month_key(ev.get("occurred_at"))      # the same month every other report uses
 
 
 def _bucket_label(ev) -> str:
@@ -144,7 +144,7 @@ def investigate_month(events: list, month: str, baseline_months: int = 3) -> dic
             continue
         samples = [{
             "id": e.get("id"),
-            "date": str(e.get("occurred_at") or "")[:10],
+            "date": twin.day_key(e.get("occurred_at")),
             "amount": _num((e.get("payload") or {}).get("amount")),
             "note": (e.get("payload") or {}).get("note"),
         } for e in sorted(cur["events"],

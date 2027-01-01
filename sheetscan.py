@@ -28,7 +28,7 @@ of it is testable without a database, a network, or an AI key.
 import io
 import re
 import logging
-from datetime import datetime, date, time
+from datetime import datetime, date, time, timedelta
 
 log = logging.getLogger("aibos.sheetscan")
 
@@ -61,6 +61,18 @@ _MONTH_YEAR = re.compile(
     r"^\s*(" + "|".join(_MONTHS) + r")[a-z]*\.?[\s\-/]*((?:19|20)?\d{2})?\s*$", re.I)
 _YEAR_MONTH = re.compile(r"^\s*(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])(?:[-/]\d{1,2})?\s*$")
 _PERIOD_WORD = re.compile(r"^\s*(?:q[1-4]|quarter\s*[1-4]|week\s*\d+|wk\s*\d+|p\d{1,2})\b", re.I)
+# Dates typed as words rather than picked from a calendar. Month names in full or
+# by their usual three letters only, so "3 marbles" and "5 mayo" are not dates.
+_MONTH_NAME = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+               r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_WEEKDAY = r"(?:(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?\.?,?\s+)?"
+_TEXT_DATE = re.compile(
+    r"^\s*" + _WEEKDAY + r"(?:\d{1,2}[/.\-]\d{1,2}[/.\-](?:\d{2}|\d{4})"
+    r"|\d{1,2}(?:st|nd|rd|th)?[\s\-/.]*(?:of\s+)?" + _MONTH_NAME + r"\.?,?[\s\-/.]*(?:\d{4}|\d{2}))\s*$", re.I)
+_DAY_MONTH = re.compile(
+    r"^\s*" + _WEEKDAY + r"(\d{1,2})(?:st|nd|rd|th)?[\s\-/.]*(?:of\s+)?(" + _MONTH_NAME + r")\.?\s*$", re.I)
+_DAY_SLASH_MONTH = re.compile(r"^\s*(\d{1,2})\s*[/\-]\s*(\d{1,2})\s*$")
+_A_YEAR = re.compile(r"(?<!\d)(20[0-4]\d)(?!\d)")
 # A sheet that only exists to divide the workbook up: "Input Tabs>>>".
 _DIVIDER = re.compile(r"[<>]{2,}|^-{3,}$|^={3,}$")
 
@@ -211,8 +223,114 @@ def to_number(v):
     return -n if neg else n
 
 
+# ── Dates written without a year ─────────────────────────────────────────────
+#
+# "15 Dec", "15/12", "Tue 15 Dec", "15th December": how most people write a cash
+# book, because the year is obvious to them. Nothing read these, so every such
+# line went into the books under the day it was imported. And a sheet headed
+# Jan, Feb … Dec was always taken to be THIS year, so last year's figures
+# imported in January landed in months that had not happened yet.
+
+def day_month(v, numeric: bool = True) -> tuple[int, int] | None:
+    """(day, month) when `v` is a day and a month with no year, else None.
+    `numeric` also reads 15/12, day first."""
+    if isinstance(v, (bool, int, float, datetime, date, time)) or is_blank(v):
+        return None
+    s = str(v)
+    m = _DAY_MONTH.match(s)
+    if m:
+        d, mo = int(m.group(1)), _MONTHS.index(m.group(2)[:3].lower()) + 1
+    else:
+        m = _DAY_SLASH_MONTH.match(s) if numeric else None
+        if not m:
+            return None
+        d, mo = int(m.group(1)), int(m.group(2))
+    try:
+        date(2024, mo, d)                 # a leap year: 29 February is a date
+    except ValueError:
+        return None
+    return d, mo
+
+
+def date_without_year(d: int, month: int, year: int | None = None, today: date | None = None) -> date | None:
+    """The date those two numbers mean: in `year` when the sheet names one,
+    else the latest one that has already happened."""
+    today = today or date.today()
+    if year:
+        try:
+            return date(year, month, d)
+        except ValueError:
+            return None
+    for y in range(today.year, today.year - 9, -1):
+        try:
+            out = date(y, month, d)
+        except ValueError:
+            continue
+        # A day's grace: it is already tomorrow in Lusaka for two hours a day.
+        if out <= today + timedelta(days=1):
+            return out
+    return None
+
+
+def reads_as_date(v, numeric: bool = True) -> bool:
+    """is_date_like(), or a date somebody typed as words or figures."""
+    if is_date_like(v):
+        return True
+    if isinstance(v, (bool, int, float, time)) or is_blank(v):
+        return False
+    return bool(_TEXT_DATE.match(str(v))) or day_month(v, numeric) is not None
+
+
+def _year_hint(sheet: str, grid: list, header_row: int) -> int | None:
+    """The year a sheet says it is about, in its name or its title rows, when
+    it names exactly one ("Costs 2026")."""
+    named = set(_A_YEAR.findall(str(sheet or "")))
+    if not named:
+        for row in grid[max(0, header_row - HEADER_LOOKAHEAD):header_row]:
+            for v in row:
+                if isinstance(v, str):
+                    named |= set(_A_YEAR.findall(v))
+    return int(next(iter(named))) if len(named) == 1 else None
+
+
+def _month_years(header: list, filled: list, hint: int | None = None, today: date | None = None) -> dict:
+    """{column: ISO date} for month headings with no year ("Jan", "Feb" …).
+
+    Read left to right they are one run of months, turning the year each time
+    the months start again (Jul … Dec, Jan … Jun). The run is pinned by a
+    heading that does say its year, else by the year the sheet names, else by
+    the last month with a figure in it, which cannot be a month still to come."""
+    today = today or date.today()
+    run, turn, before = [], 0, None
+    for c in sorted(range(len(header)) if filled is None else {c for c, _ in filled}):
+        m = _MONTH_YEAR.match(text_of(header[c])) if isinstance(header[c], str) else None
+        if not m:
+            continue
+        month = _MONTHS.index(m.group(1)[:3].lower()) + 1
+        if before is not None and month < before:
+            turn += 1
+        before = month
+        year = int(m.group(2)) if m.group(2) else None
+        run.append((c, month, turn, year + 2000 if year is not None and year < 100 else year))
+    bare = [r for r in run if r[3] is None]
+    if not bare:
+        return {}
+    pinned = next((r for r in run if r[3] is not None), None)
+    if pinned:
+        first = pinned[3] - pinned[2]
+    elif hint:
+        first = hint
+    else:
+        has = {c for c, full in (filled or []) if full}
+        last = next((r for r in reversed(bare) if r[0] in has), bare[0])
+        first = (today.year if last[1] <= today.month else today.year - 1) - last[2]
+    return {c: f"{first + t:04d}-{month:02d}-01" for c, month, t, _ in bare}
+
+
 def period_iso(v) -> str | None:
-    """A period header as an ISO date: a real date cell, or text like "Jul-26"."""
+    """A period header as an ISO date: a real date cell, or text like "Jul-26".
+    A month with no year is taken as this year here; _month_years() reads a
+    whole run of them."""
     if isinstance(v, bool):
         return None
     if isinstance(v, datetime):
@@ -559,21 +677,49 @@ def _date_column(grid: list, data_rows: list, used: list) -> int | None:
     """The column holding the date, judged by what is in it."""
     for c in used:
         vals = [grid[r][c] for r in data_rows if c < len(grid[r]) and not is_blank(grid[r][c])]
-        if vals and sum(1 for v in vals if is_date_like(v)) >= max(1, len(vals) * 0.5):
+        if vals and sum(1 for v in vals if reads_as_date(v, numeric=_dateish(grid, data_rows, c))) \
+                >= max(1, len(vals) * 0.5):
             return c
     return None
 
 
-def _carried_dates(grid: list, data_rows: list, col: int) -> dict:
+def _dateish(grid: list, data_rows: list, col: int) -> bool:
+    """Is this column headed as a date? Only then is "15/12" read as one: in
+    any other column it is as likely a size, a share or a part number."""
+    top = data_rows[0] if data_rows else 0
+    for r in range(top - 1, max(-1, top - 1 - HEADER_LOOKAHEAD), -1):
+        v = grid[r][col] if col < len(grid[r]) else None
+        if isinstance(v, str) and v.strip():
+            return _says_date(v)
+    return False
+
+
+def _says_date(heading) -> bool:
+    return bool(re.search(r"\b(?:date|day|when|dt)\b", _norm(heading)))
+
+
+def _carried_dates(grid: list, data_rows: list, col: int, year: int | None = None) -> dict:
     """{row: the date that row belongs to}, blanks inheriting the date above.
 
     A ledger writes the date once and the next few lines belong to it. Read
-    literally, those lines have no date and land nowhere in the timeline."""
+    literally, those lines have no date and land nowhere in the timeline.
+
+    A date with no year takes the sheet's own (`year`), or the one year the
+    rest of the column names, or the latest that has already happened."""
+    def at(r):
+        return grid[r][col] if col < len(grid[r]) else None
+
+    if year is None:
+        named = {v.year for v in map(at, data_rows) if isinstance(v, (datetime, date))}
+        named |= {int(y) for v in map(at, data_rows) if isinstance(v, str) for y in _A_YEAR.findall(v)}
+        year = next(iter(named)) if len(named) == 1 else None
     out, last = {}, None
     for r in data_rows:
-        v = grid[r][col] if col < len(grid[r]) else None
-        if not is_blank(v) and is_date_like(v):
-            last = v
+        v = at(r)
+        if not is_blank(v) and reads_as_date(v):
+            dm = day_month(v)
+            when = date_without_year(*dm, year=year) if dm else None
+            last = when.isoformat() if when else v
         out[r] = last
     return out
 
@@ -680,7 +826,7 @@ def _row_has_value(row: dict) -> bool:
 
 
 def _unpivot(grid: list, header: list, names: list, data_rows: list,
-             p0: int, p1: int, used: list) -> tuple:
+             p0: int, p1: int, used: list, year: int | None = None) -> tuple:
     """Name | Jul | Aug | Sep → one row per name per month.
 
     A matrix is how people lay a year out on a page, and the only shape AI-BOS
@@ -696,6 +842,9 @@ def _unpivot(grid: list, header: list, names: list, data_rows: list,
     keep_after = [c for c in after if names[c] not in dropped]
     # The date each period column stands for, read once from the header row.
     periods = {c: (period_iso(header[c]) or names[c]) for c in range(p0, p1 + 1)}
+    filled = [(c, any(c < len(grid[r]) and to_number(grid[r][c]) for r in data_rows))
+              for c in range(p0, p1 + 1)]
+    periods.update(_month_years(header, filled, year))
 
     out = []
     for r in data_rows:
@@ -781,7 +930,8 @@ def _build_table(sheet: str, grid: list, start: int, end: int, index: int,
     }
 
     if matrix:
-        rows, columns, label_names, dropped = _unpivot(grid, header, names, data_rows, p0, p1, used)
+        rows, columns, label_names, dropped = _unpivot(grid, header, names, data_rows, p0, p1, used,
+                                                       _year_hint(sheet, grid, header_row))
         table["columns"] = columns
         table["label_columns"] = label_names
         table["period_count"] = p1 - p0 + 1
@@ -792,7 +942,8 @@ def _build_table(sheet: str, grid: list, start: int, end: int, index: int,
                 ") were left out, so a total is not imported on top of the months it adds up.")
     else:
         date_col = _date_column(grid, data_rows, used)
-        dates = _carried_dates(grid, data_rows, date_col) if date_col is not None else {}
+        dates = (_carried_dates(grid, data_rows, date_col, _year_hint(sheet, grid, header_row))
+                 if date_col is not None else {})
         pair = _money_pair(names, used)
         if pair:
             rows = _split_in_out(grid, names, data_rows, used,

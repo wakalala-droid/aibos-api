@@ -5270,6 +5270,7 @@ def documents_import(
     events, skipped, per_table, new_workers, new_products = [], [], [], set(), set()
     event_keys: list = []          # each event's workbook line, kept once it is saved
     already = 0
+    undated = 0                    # lines whose date could not be read: they wait for the owner
 
     for table in scanned["tables"]:
         if table["id"] not in picked:
@@ -5313,6 +5314,8 @@ def documents_import(
             events.append(ev)
             event_keys.append(row.get("_key"))
             made += 1
+            if mapping.get("date") and ev.occurred_at is None:
+                undated += 1
             extra = verdict.get("payload_extra") or {}
             if verdict.get("kind") == "wages" and not extra.get("employee_id") and extra.get("employee"):
                 new_workers.add(extra["employee"])
@@ -5367,6 +5370,9 @@ def documents_import(
         "recorded": recorded,
         # Workbook lines left out because an earlier upload already brought them in.
         "already": already,
+        # Lines under today's date because theirs could not be read, waiting for
+        # the owner to put the right one.
+        "undated": undated,
     }
 
 
@@ -5406,6 +5412,13 @@ def _row_to_event(row: dict, mapping: dict, verdict: dict, currency: str, table:
     if row.get("_row"):
         payload["source_row"] = row["_row"]
 
+    # When it happened. A table with a date column and a line in it that gives
+    # no readable date waits for the owner, instead of counting as today's.
+    occurred = ingestion._parse_date(row.get(mapping.get("date"))) if mapping.get("date") else None
+    undated = bool(mapping.get("date")) and occurred is None
+    if undated:
+        payload["note"] = ingestion.undated_note(row.get(mapping.get("date")), payload["note"])
+
     # A figure that was negative in its column is money coming back. Booked as an
     # ordinary receipt it would show as income the business never earned.
     # Decided HERE, once the note, the payment method and the source row are
@@ -5418,9 +5431,7 @@ def _row_to_event(row: dict, mapping: dict, verdict: dict, currency: str, table:
         payload["note_reversal"] = True
         return nervous.EventIn(
             event_type="Refund", payload=payload, source="excel",
-            occurred_at=ingestion._parse_date(row.get(mapping.get("date")))
-            if mapping.get("date") else None,
-            confidence=0.7)
+            occurred_at=occurred, confidence=ingestion.UNDATED_CONFIDENCE if undated else 0.7)
 
     etype = verdict.get("event_type") or "Expense"
     if cp not in (None, "") and not any(k in payload for k in ("customer", "supplier", "employee")):
@@ -5428,7 +5439,6 @@ def _row_to_event(row: dict, mapping: dict, verdict: dict, currency: str, table:
     if etype == "Expense" and not payload.get("category"):
         payload["category"] = "general"
 
-    occurred = ingestion._parse_date(row.get(mapping.get("date"))) if mapping.get("date") else None
     return nervous.EventIn(
         event_type=etype,
         payload=payload,
@@ -5439,7 +5449,8 @@ def _row_to_event(row: dict, mapping: dict, verdict: dict, currency: str, table:
         # A line of the AI-BOS workbook that nothing had to be worked out for
         # (the owner chose the sheet, the date, the amount and the category)
         # is the owner's own entry, booked like one typed on the Record page.
-        confidence=min(float(verdict.get("confidence") or 0.5), 0.99 if verdict.get("sure") else 0.98),
+        confidence=ingestion.UNDATED_CONFIDENCE if undated else
+        min(float(verdict.get("confidence") or 0.5), 0.99 if verdict.get("sure") else 0.98),
     )
 
 

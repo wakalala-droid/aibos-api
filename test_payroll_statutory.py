@@ -112,8 +112,34 @@ def test_totals_add_up_to_the_ngwee():
 
 def test_a_year_nobody_has_checked_says_so():
     assert payroll.rates_note("2026-12-28") is None
+    note = payroll.rates_note("2028-01-28")
+    assert note and "2028" in note and "2027 rates" in note
+
+
+def test_2027_paye_has_the_new_top_band():
+    """Income Tax (Amendment) Act No. 81 of 2026, s.12(a): 37% stops at
+    K444,000 a year (K37,000 a month) and pay above it is taxed at 39.5%."""
+    new, old = payroll.current_rates("2027-01-28"), payroll.current_rates("2026-12-31")
+    assert new["paye_bands"] == [(5100.0, 0.0), (7100.0, 0.20), (9200.0, 0.30), (37000.0, 0.37), (None, 0.395)]
+    assert old["paye_bands"][-1] == (None, 0.37)                        # December keeps its own law
+    for pay in (4_000, 9_500, 20_000, 37_000):                          # nobody at or under K37,000 pays more
+        assert payroll.compute_paye(pay, new["paye_bands"]) == payroll.compute_paye(pay, old["paye_bands"])
+    assert payroll.compute_paye(50_000, new["paye_bands"]) == 16_451.0
+    assert payroll.compute_paye(50_000, old["paye_bands"]) == 16_126.0  # K325 less: 2.5% of K13,000
+    # The day the pay is paid decides (Employer's Guide 8.2): December's pay paid in January is 2027's.
+    assert payroll.work_out_paye(10_000, new, second_job=True)["paye"] == 3_950.0
+    assert payroll.public_rates(new)["paye_bands"][-1] == {"up_to": None, "rate": 0.395}
+
+
+def test_2027_says_only_the_napsa_ceiling_is_still_to_come():
     note = payroll.rates_note("2027-01-28")
-    assert note and "2027" in note and "2026 rates" in note
+    assert "NAPSA" in note and "K37,236" in note and "PAYE is on the 2027 law" in note
+    rules = payroll.rules_for_ai("2027-01-28")
+    assert "37% up to K37,000" in rules and "39.5% above K37,000" in rules
+    assert "has not announced its 2027 ceiling" in rules
+    assert "has not announced" not in payroll.rules_for_ai("2026-12-28")
+    assert payroll.public_rates(payroll.current_rates("2027-01-28"))["napsa_ceiling_confirmed"] is False
+    assert payroll.public_rates(payroll.current_rates("2026-12-28"))["napsa_ceiling_confirmed"] is True
 
 
 def test_an_old_payslip_reads_with_both_halves():

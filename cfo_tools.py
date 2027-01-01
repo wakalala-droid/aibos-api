@@ -233,7 +233,7 @@ def _query_events(db, user_id, args, business_id=None):
     import money
     slim = [{
         "id": e.get("id"),
-        "date": str(e.get("occurred_at") or "")[:10],
+        "date": twin.day_key(e.get("occurred_at")),
         "type": e.get("event_type"),
         "amount": _num((e.get("payload") or {}).get("amount")),
         **{k: (e.get("payload") or {}).get(k)

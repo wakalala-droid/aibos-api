@@ -42,6 +42,7 @@ receivables/payables instead of cash.
 import logging
 import math
 from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 
 import money
 
@@ -155,13 +156,36 @@ def _num(v, default=0.0) -> float:
         return float(default)
 
 
+# Lusaka is UTC+2 all year. Entries are stored in UTC, so a sale rung up at
+# 00:30 on New Year's Day is 22:30 on 31 December there: read as it stands, it
+# was counted in December's sales and December's profit (1 January 2027). The
+# owner's day is the one that counts, as the money line has always had it.
+_LUSAKA = timezone(timedelta(hours=2))
+
+
+def day_key(occurred_at) -> str:
+    """The owner's calendar day for an entry, 'YYYY-MM-DD'; '' when it has none."""
+    s = str(occurred_at or "")
+    if len(s) < 10 or s[4] != "-":
+        return ""
+    # Only the last two hours of a UTC day are another day in Lusaka, and a
+    # bare date is the day it says.
+    utc = s.endswith(("Z", "+00:00", "+00"))
+    if len(s) < 16 or (utc and s[11:13] < "22"):
+        return s[:10]
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return s[:10]
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_LUSAKA).date().isoformat()
+
+
 def _month_key(occurred_at) -> str:
-    """'YYYY-MM' bucket from an ISO timestamp string. Falls back to 'unknown'."""
-    if not occurred_at:
-        return "unknown"
-    s = str(occurred_at)
-    # ISO8601 begins 'YYYY-MM-...' — slice is robust without parsing.
-    return s[:7] if len(s) >= 7 and s[4] == "-" else "unknown"
+    """The owner's month for an entry, 'YYYY-MM'. Falls back to 'unknown'."""
+    s = str(occurred_at or "")
+    return (day_key(s) or s)[:7] if len(s) >= 7 and s[4] == "-" else "unknown"
 
 
 def _empty_state() -> dict:

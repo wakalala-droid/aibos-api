@@ -293,12 +293,17 @@ _SCHEMA_PROBES = (
     (41, "business_interviews", "plan_applied_at"),
     (42, "employees", "phone"),
     (42, "payslips", "sent_via"),
+    (43, "employees", "paye_prior"),
+    (43, "profiles", "payroll_employer"),
+    (44, "employees", "date_of_birth"),
+    (44, "employees", "guard"),
     (45, "client_prospects", "dedupe_key"),
     (46, "client_prospects", "linkedin"),
     (47, "ai_actions", "how"),
     (47, "ai_autopilot", "is_on"),
     (48, "aibos_reviews", "show_on_site"),
     (49, "payment_accounts", "public_key"),
+    (50, "profiles", "assistant_prefs"),
 )
 
 _schema_cache: tuple[dict, float] | None = None
