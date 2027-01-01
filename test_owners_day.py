@@ -76,3 +76,31 @@ def test_a_day_with_no_time_is_that_day():
 def test_the_download_shows_the_owners_day():
     text = exports.events_csv([_sale(AFTER_MIDNIGHT)]) if hasattr(exports, "events_csv") else ""
     assert not text or "2027-01-01" in text
+
+
+def test_a_guest_who_pays_after_midnight_paid_today(monkeypatch):
+    """At 00:30 on 1 January a payment dated 1 January was refused as being in
+    the future, because the server was still on 31 December."""
+    import pytest
+    import hospitality as h
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(AFTER_MIDNIGHT)
+
+    class Recorded(Exception):
+        pass
+
+    def reached(*_a, **_k):
+        raise Recorded
+
+    booking = {"id": "b1", "status": "confirmed", "total_amount": 500, "deposit_amount": None,
+               "payment_status": "unpaid", "check_in": "2026-12-30", "check_out": "2027-01-02"}
+    monkeypatch.setattr(h, "datetime", Clock)
+    monkeypatch.setattr(h, "get_booking", lambda *_a: dict(booking))
+    monkeypatch.setattr(h, "_post_stay_payment", reached)
+    with pytest.raises(Recorded):
+        h.add_booking_payment(None, "u1", "b1", 100, paid_on="2027-01-01")
+    with pytest.raises(ValueError, match="future"):
+        h.add_booking_payment(None, "u1", "b1", 100, paid_on="2027-01-02")

@@ -20,7 +20,7 @@ land as additional helpers in this same module, mirroring how payroll grew.
 import logging
 import re
 import secrets
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import nervous_system as nervous
 import field_crypto
@@ -2754,7 +2754,9 @@ def add_booking_payment(db, user_id: str, booking_id: str, amount, paid_on=None,
             d = date.fromisoformat(str(paid_on)[:10])
         except ValueError:
             raise ValueError("That date is not a real date.") from None
-        if d > datetime.now(timezone.utc).date():
+        # The owner's day: Lusaka is two hours ahead of UTC all year, so from
+        # midnight to 02:00 a payment taken today was refused as tomorrow's.
+        if d > (datetime.now(timezone.utc) + timedelta(hours=2)).date():
             raise ValueError("A payment cannot be dated in the future.")
         day = f"{d.isoformat()}T12:00:00+00:00"
 
