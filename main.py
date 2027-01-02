@@ -8,7 +8,6 @@ import re
 import io
 import json
 import hashlib
-import ipaddress
 import time
 import uuid
 import logging
@@ -2722,43 +2721,6 @@ def health():
         # How much of Find clients' own map directory this server knows is
         # held, and its last harvest (no Storage read here).
         "find_clients_directory": find_clients.directory_status(),
-    }
-
-
-# TEMPORARY (2 Jan 2027): what Render puts in X-Forwarded-For, measured rather
-# than guessed. The booking limit reads the last entry, and nothing Render has
-# written says whose address that is. Goes again as soon as it is answered.
-_ADDRESS_SALT = os.urandom(8)
-_CLOUDFLARE = [ipaddress.ip_network(n) for n in (
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
-    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
-    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
-    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
-    "2a06:98c0::/29", "2c0f:f248::/32")]
-
-
-@app.get("/health/address")
-def health_address(request: Request):
-    """How the caller's own address reached this API. Kinds and a salted tag
-    per entry, never an address."""
-    def kind(value: str) -> Dict[str, Any]:
-        try:
-            ip = ipaddress.ip_address(value)
-        except ValueError:
-            return {"kind": "not an address", "tag": ""}
-        name = ("private" if ip.is_private or ip.is_loopback else
-                "cloudflare" if any(ip.version == n.version and ip in n for n in _CLOUDFLARE) else "public")
-        return {"kind": f"{name} v{ip.version}",
-                "tag": hashlib.sha256(_ADDRESS_SALT + str(ip).encode()).hexdigest()[:6]}
-
-    one = lambda h: kind(request.headers[h].strip()) if request.headers.get(h) else None  # noqa: E731
-    return {
-        "x_forwarded_for": [kind(v.strip()) for v in request.headers.get("x-forwarded-for", "").split(",") if v.strip()],
-        "x_forwarded_for_headers": len(request.headers.getlist("x-forwarded-for")),
-        "cf_connecting_ip": one("cf-connecting-ip"),
-        "true_client_ip": one("true-client-ip"),
-        "x_real_ip": one("x-real-ip"),
-        "peer": kind(request.client.host if request.client else ""),
     }
 
 
@@ -9011,17 +8973,18 @@ def public_stay_booking_request(site_token: str, request: Request,
 
     # Per-IP, because there is no user to count against. A real guest sends one
     # request and thinks about it; this only ever stops a script.
-    # The RIGHTMOST entry, not the leftmost.
     #
-    # X-Forwarded-For is a list the caller can start: anyone may send
-    # "X-Forwarded-For: 1.2.3.4" and the proxy appends the real address after
-    # it. Reading the leftmost entry therefore reads a value the attacker chose,
-    # so rotating it walked straight through a per-IP throttle AND filled the
-    # limiter's key table with junk. The rightmost hop is the one our own proxy
-    # wrote, which is the closest thing to the truth we have.
+    # Measured on Render, 2 Jan 2027. X-Forwarded-For arrives as "whatever the
+    # caller sent, the real address, Cloudflare, Render". The first entry is
+    # the caller's own choice, so rotating it would walk through this limit.
+    # The last is one of Render's private addresses, so reading it gave every
+    # guest one allowance to share. CF-Connecting-IP is the real address, and
+    # Cloudflare refuses a request that brings its own (403, error 1000). That
+    # holds on Render only: on another host a caller could simply send it.
     _forwarded = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
-    client_ip = (_forwarded[-1] if _forwarded
-                 else (request.client.host if request.client else "unknown"))
+    client_ip = ((_host_name() == "render" and request.headers.get("cf-connecting-ip", "").strip())
+                 or (_forwarded[-1] if _forwarded
+                     else (request.client.host if request.client else "unknown")))
     try:
         allowed, retry = rate_limit.check(f"ip:{client_ip}", "public_booking", 10, 3600)
     except Exception:  # noqa: BLE001 — never block a real guest on a limiter bug
