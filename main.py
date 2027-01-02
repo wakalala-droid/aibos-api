@@ -8954,6 +8954,11 @@ def public_stay_payments(site_token: str):
             "test_mode": bool(account is not None and account.environment == "sandbox")}
 
 
+def _public_booking_answer(result: Dict[str, Any]) -> Dict[str, Any]:
+    """owner_id and the full booking row are ours, not the internet's."""
+    return {k: v for k, v in result.items() if k not in ("owner_id", "booking", "repeat")}
+
+
 @app.post("/public/stay/{site_token}/booking-request")
 def public_stay_booking_request(site_token: str, request: Request,
                                       body: Dict[str, Any] = Body(...)):
@@ -9009,6 +9014,12 @@ def public_stay_booking_request(site_token: str, request: Request,
         code = 404 if str(e) in ("Unknown site.", "That residence does not exist.") else 400
         raise HTTPException(status_code=code, detail=str(e))
 
+    # The same send arriving a second time (the browser's own retry). It gets the
+    # answer its first copy got; the owner and the guest have been told already.
+    if result.get("repeat"):
+        emailed = ((result.get("booking") or {}).get("guest_emails") or {}).get("received")
+        return {"ok": True, **_public_booking_answer(result), "guest_emailed": bool(emailed)}
+
     # Tell the owner, without delay. Best-effort in the same shape as the spine
     # bridge: a dead mail provider must never cost somebody the booking that
     # just came in.
@@ -9034,9 +9045,7 @@ def public_stay_booking_request(site_token: str, request: Request,
         log.warning("[hospitality] pay link for the request email failed: %s", e)
     guest = guest_mail.deliver(db, result.get("owner_id"), booking_row, "received")
 
-    # owner_id and the full booking row are ours, not the internet's.
-    public = {k: v for k, v in result.items() if k not in ("owner_id", "booking")}
-    return {"ok": True, **public, "guest_emailed": bool(guest.get("sent"))}
+    return {"ok": True, **_public_booking_answer(result), "guest_emailed": bool(guest.get("sent"))}
 
 
 # ── Notifications ───────────────────────────────────────────────────────────

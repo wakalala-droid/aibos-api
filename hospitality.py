@@ -20,6 +20,7 @@ land as additional helpers in this same module, mirroring how payroll grew.
 import logging
 import re
 import secrets
+import uuid
 from datetime import date, datetime, timedelta, timezone
 
 import nervous_system as nervous
@@ -621,8 +622,9 @@ def get_guest(db, user_id: str, guest_id: str, reveal: bool = False) -> dict:
     return _guest_for_read(rows[0], reveal=reveal)
 
 
-def create_guest(db, user_id: str, data: dict) -> dict:
-    row = {"user_id": user_id, **_clean_guest(data)}
+def create_guest(db, user_id: str, data: dict, guest_id: str | None = None) -> dict:
+    """`guest_id` is for our own code only; an id in `data` is never used."""
+    row = {"user_id": user_id, **_clean_guest(data), **({"id": guest_id} if guest_id else {})}
     # Seal the ID document before it ever touches a row. If a number was supplied
     # but no key is configured, refuse rather than store plaintext (fail closed).
     idnum = data.get("id_document_number")
@@ -1243,6 +1245,10 @@ def _insert_booking(db, row: dict):
     try:
         return db.table("bookings").insert(row).execute()
     except Exception as e:  # noqa: BLE001
+        if "pay_token" in row and _no_stay_link_schema(e):
+            # Pre-0035 there is nowhere to keep a pay link. Only the link goes:
+            # everything the guest typed still has its columns.
+            return _insert_booking(db, {k: v for k, v in row.items() if k != "pay_token"})
         text = str(e)
         if not ("PGRST204" in text or "schema cache" in text
                 or ("column" in text.lower() and "not" in text.lower())):
@@ -1256,7 +1262,8 @@ def _insert_booking(db, row: dict):
             "the detail in source_notes. Run 0029_booking_engine.sql. (%s)",
             ", ".join(missing), text[:200],
         )
-        kept = {k: v for k, v in row.items() if k not in _M0029_COLUMNS}
+        # A database without 0029 has no 0035 either, so the pay link goes too.
+        kept = {k: v for k, v in row.items() if k not in _M0029_COLUMNS and k != "pay_token"}
         carried = "; ".join(f"{k}: {row[k]}" for k in missing if row.get(k))
         if carried:
             kept["source_notes"] = ((kept.get("source_notes") or "") +
@@ -1265,7 +1272,9 @@ def _insert_booking(db, row: dict):
         return db.table("bookings").insert(kept).execute()
 
 
-def create_booking(db, user_id: str, data: dict) -> dict:
+def create_booking(db, user_id: str, data: dict, fixed: dict | None = None) -> dict:
+    """`fixed` is for our own code only (the id and pay link of a website
+    request). `data` can be a request body, so those are never read from it."""
     unit_id = data.get("unit_id")
     if not unit_id:
         raise ValueError("A booking must name a unit.")
@@ -1281,7 +1290,7 @@ def create_booking(db, user_id: str, data: dict) -> dict:
     if status in BLOCKING_STATUSES:
         _assert_free(db, user_id, unit_id, clean["check_in"], clean["check_out"])
 
-    row = {"user_id": user_id, **clean}
+    row = {"user_id": user_id, **clean, **(fixed or {})}
     res = _insert_booking(db, row)
     saved = (getattr(res, "data", None) or [row])[0]
 
@@ -2373,8 +2382,68 @@ def _checked_total(unit: dict, nights: int, quoted: float) -> tuple[float, str]:
     return quoted, ""
 
 
+# ── The same send, received twice ────────────────────────────────────────────
+# Chrome and Edge send a POST again by themselves when a connection they have
+# already used drops before any answer arrives (proved with a bare page, 2 Jan
+# 2027). The second copy met the dates its own first copy was holding, so the
+# guest read "those dates have just been taken" while we held them for them.
+# The website makes one reference per send and both copies carry it.
+
+def _send_id(kind: str, *parts) -> str:
+    """One id per send, worked out from the send itself. Two copies arriving
+    together both find the dates free; they also ask for the same row, and the
+    primary key lets only one of them have it. Nothing to migrate."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "\n".join(["aibos-website-request", kind, *map(str, parts)])))
+
+
+def _is_duplicate(exc: Exception) -> bool:
+    text = str(exc)
+    return "23505" in text or "duplicate key" in text
+
+
+def _same_request(db, owner: str, unit_id: str, check_in: str, check_out: str,
+                  reference: str, email: str) -> dict | None:
+    """The booking this very request already made, if it made one. Every detail
+    must match, because the answer carries that booking's pay link."""
+    if not reference or not email:
+        return None
+    try:
+        res = (db.table("bookings").select("*")
+               .eq("user_id", owner).eq("unit_id", unit_id).eq("source", "website")
+               .eq("check_in", check_in).eq("check_out", check_out)
+               .eq("reference", reference).eq("guest_email", email)
+               .order("created_at", desc=True).limit(1).execute())
+        rows = getattr(res, "data", None) or []
+    except Exception as e:  # noqa: BLE001 (the date check still stands in the way)
+        log.warning("[hospitality] public request: repeat check skipped: %s", e)
+        return None
+    return rows[0] if rows else None
+
+
+def _request_result(owner: str, unit: dict, booking: dict, reference: str,
+                    check_in: str, check_out: str, repeat: bool = False) -> dict:
+    return {
+        # Stripped off by the route before it answers the website: the owner's
+        # id and the full row are ours, not the internet's. They are here so the
+        # alert knows who to tell and what to say.
+        "owner_id": owner,
+        "booking": booking,
+        # A repeat has been announced already. The route tells nobody again.
+        "repeat": repeat,
+        "reference": reference,
+        "booking_id": booking.get("id"),
+        "status": booking.get("status") or "pending",
+        "unit": unit.get("unit_name"),
+        "check_in": check_in,
+        "check_out": check_out,
+        # The website shows "Pay now" with it. It addresses this booking only.
+        "pay_token": booking.get("pay_token"),
+    }
+
+
 def public_booking_request(db, token: str, data: dict) -> dict:
-    """Take a booking request from a website. Creates a `pending` booking."""
+    """Take a booking request from a website. Creates a `pending` booking, or
+    answers with the one this same request already made."""
     prop = _site_for_token(db, token)
     owner = prop["user_id"]
     unit = _unit_by_slug(db, prop, data.get("slug") or data.get("unit_slug"))
@@ -2401,6 +2470,17 @@ def public_booking_request(db, token: str, data: dict) -> dict:
 
     phone = _capped(data, "phone")
 
+    reference = _capped(data, "reference")
+    send = (owner, unit["id"], check_in.isoformat(), check_out.isoformat(), reference, email)
+
+    def already_made() -> dict | None:
+        made = _same_request(db, *send)
+        return made and _request_result(owner, unit, made, reference, send[2], send[3], repeat=True)
+
+    again = already_made()
+    if again:
+        return again
+
     # Reuse the guest record when this person has stayed before, so the CRM does
     # not grow a duplicate for every request from the same address — and keep it
     # CURRENT. Matching on email used to skip the write entirely, so a returning
@@ -2423,18 +2503,23 @@ def public_booking_request(db, token: str, data: dict) -> dict:
             # had, and decide which is true.
             guest_id = rows[0]["id"]
         else:
-            guest_id = create_guest(db, owner, {
-                "full_name": full_name, "email": email, "phone": phone,
-                "notes": "Added from the website booking form.",
-            }).get("id")
+            wanted = _send_id("guest", *send) if reference else None
+            try:
+                guest_id = create_guest(db, owner, {
+                    "full_name": full_name, "email": email, "phone": phone,
+                    "notes": "Added from the website booking form.",
+                }, wanted).get("id")
+            except Exception as e:  # noqa: BLE001
+                if not (wanted and _is_duplicate(e)):
+                    raise
+                guest_id = wanted    # the other copy of this send has just added them
     except Exception as e:  # noqa: BLE001 — a request is worth more than a CRM row
         log.warning("[hospitality] public request: guest record failed: %s", e)
 
-    reference = _capped(data, "reference")
     quoted = max(_num(data.get("totalZmw"), 0.0), 0.0)
     total, price_note = _checked_total(unit, (check_out - check_in).days, quoted)
 
-    booking = create_booking(db, owner, {
+    details = {
         "unit_id": unit["id"],
         "guest_id": guest_id,
         "check_in": check_in.isoformat(),
@@ -2464,35 +2549,33 @@ def public_booking_request(db, token: str, data: dict) -> dict:
         # "show the notes" screen no longer mixes two unrelated things.
         "source_notes": "Booking request from the property website."
                         + (f" {price_note}" if price_note else ""),
-    })
+    }
     # The link the guest pays on, made with the request. Paying the full price
     # through it confirms the booking (record_link_payment), so a guest who
-    # pays is not left waiting on a person to say yes. Pre-0035 there is
-    # nowhere to keep it and the request goes on exactly as before.
-    pay_token = secrets.token_urlsafe(32)
+    # pays is not left waiting on a person to say yes. Saved in the same write
+    # as the booking, so a second copy of the request can never read the
+    # booking without it. Pre-0035 there is nowhere to keep it and the request
+    # goes on without one (_insert_booking).
+    fixed = {"pay_token": secrets.token_urlsafe(32)}
+    if reference:
+        fixed["id"] = _send_id("booking", *send)
     try:
-        (db.table("bookings").update({"pay_token": pay_token})
-         .eq("id", booking.get("id")).eq("user_id", owner).execute())
-        booking["pay_token"] = pay_token
-    except Exception as e:  # noqa: BLE001 (a request is worth more than its pay link)
-        if not _no_stay_link_schema(e):
-            log.warning("[hospitality] public request: pay link not made: %s", e)
-        pay_token = None
-    return {
-        # Stripped off by the route before it answers the website: the owner's
-        # id and the full row are ours, not the internet's. They are here so the
-        # alert knows who to tell and what to say.
-        "owner_id": owner,
-        "booking": booking,
-        "reference": reference,
-        "booking_id": booking.get("id"),
-        "status": "pending",
-        "unit": unit.get("unit_name"),
-        "check_in": check_in.isoformat(),
-        "check_out": check_out.isoformat(),
-        # The website shows "Pay now" with it. It addresses this booking only.
-        "pay_token": pay_token,
-    }
+        booking = create_booking(db, owner, details, fixed)
+    except Exception as e:  # noqa: BLE001
+        taken = isinstance(e, DatesUnavailable)
+        if not reference or not (taken or _is_duplicate(e)):
+            raise
+        # Two copies at once: the other one was saved after we looked.
+        again = already_made()
+        if again:
+            return again
+        if taken:
+            raise
+        # The id belongs to a booking that no longer matches: the owner has
+        # moved it since. These dates are free, so this is a request of its own.
+        fixed.pop("id")
+        booking = create_booking(db, owner, details, fixed)
+    return _request_result(owner, unit, booking, reference, send[2], send[3])
 
 
 # ── Payment links for stays (migration 0035) ─────────────────────────────────
