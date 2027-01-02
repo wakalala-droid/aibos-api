@@ -17,11 +17,11 @@ Roles:
   owner       full control.
   staff       records events (they land PENDING — the per-role trust gate in
               nervous_system.decide_status via actor_role); reads the
-              day-to-day, not the money pages.
+              day-to-day, not the money pages, and cannot export.
   accountant  reads everything + exports; writes nothing.
 
 Enforcement is via FastAPI dependencies (require_context / require_write /
-require_owner) so a route declares the access it needs and members are
+require_books / require_owner) so a route declares the access it needs and members are
 rejected with 403 before any work. Fail-closed: an unreadable membership
 table degrades everyone to owner-of-self (the pre-0022 behaviour), never to
 someone else's tenant.
@@ -183,6 +183,16 @@ def require_owner(ctx: Context = Depends(require_context)) -> Context:
     if not ctx.is_owner:
         raise HTTPException(status_code=403,
                             detail="Only the business owner can do this.")
+    return ctx
+
+
+def require_books(ctx: Context = Depends(require_context)) -> Context:
+    """Owner or accountant: taking the books away as a file. Staff record the
+    day and are kept off the money pages, and the export is every money page at
+    once. It used to answer any member (2 Jan 2027)."""
+    if ctx.role == "staff":
+        raise HTTPException(status_code=403,
+                            detail="Only the business owner or the accountant can export the books.")
     return ctx
 
 

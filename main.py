@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Query, Depends, Body, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 # ─── Engine imports ──────────────────────────────────────────────────────────
@@ -85,6 +85,7 @@ import seasons as seasons_api
 import starter_book
 import rate_limit
 import exports as exports_api
+import full_export
 import pdfdoc
 import schedule_items as schedule_api
 import schedule_reminders
@@ -5814,23 +5815,66 @@ def forget_mapping(mapping_id: str, ctx: membership.Context = Depends(membership
     return {"ok": True}
 
 
-# ── Accountant export pack (audit #27/#28) ────────────────────────────────────
-# Owner or accountant may pull the books out as CSV (read-only, so any role).
+# ── Export pack (audit #27/#28; Excel and "Export everything", 2 Jan 2027) ────
+# The owner or the accountant may pull the open business's books out. CSV is for
+# accounting software; Excel is for a person, with every date showing
+# (exports.py says why the CSV's did not). "Everything" is the owner's alone.
+
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _attachment(content, media: str, filename: str) -> Response:
+    return Response(content=content, media_type=media,
+                    headers={"Content-Disposition": f"attachment; filename={filename}", "Cache-Control": "no-store"})
+
 
 @app.get("/export/events.csv")
-def export_events(ctx: membership.Context = Depends(membership.require_context)):
-    db = _require_db()
-    events = nervous.list_events(db, ctx.tenant, limit=100000, business_id=ctx.business_id)
-    return Response(content=exports_api.events_csv(events), media_type="text/csv",
-                    headers={"Content-Disposition": "attachment; filename=aibos_events.csv"})
+def export_events(ctx: membership.Context = Depends(membership.require_books)):
+    events = nervous.list_events(_require_db(), ctx.tenant, limit=100000, business_id=ctx.business_id)
+    return _attachment(exports_api.events_csv(events), "text/csv", "aibos_events.csv")
+
+
+@app.get("/export/events.xlsx")
+def export_events_excel(ctx: membership.Context = Depends(membership.require_books)):
+    events = nervous.list_events(_require_db(), ctx.tenant, limit=100000, business_id=ctx.business_id)
+    return _attachment(exports_api.events_xlsx(events), _XLSX, "aibos_events.xlsx")
 
 
 @app.get("/export/pnl.csv")
-def export_pnl(ctx: membership.Context = Depends(membership.require_context)):
-    db = _require_db()
-    state = twin.get_state(db, ctx.tenant, ctx.business_id)
-    return Response(content=exports_api.pnl_csv(state.get("monthly", [])), media_type="text/csv",
-                    headers={"Content-Disposition": "attachment; filename=aibos_pnl.csv"})
+def export_pnl(ctx: membership.Context = Depends(membership.require_books)):
+    state = twin.get_state(_require_db(), ctx.tenant, ctx.business_id)
+    return _attachment(exports_api.pnl_csv(state.get("monthly", [])), "text/csv", "aibos_pnl.csv")
+
+
+@app.get("/export/pnl.xlsx")
+def export_pnl_excel(ctx: membership.Context = Depends(membership.require_books)):
+    state = twin.get_state(_require_db(), ctx.tenant, ctx.business_id)
+    return _attachment(exports_api.pnl_xlsx(state.get("monthly", [])), _XLSX, "aibos_pnl.xlsx")
+
+
+@app.post("/export/everything")
+def export_everything(ctx: membership.Context = Depends(membership.require_owner),
+                      _: str = Depends(rate_limit.limiter("export_all", 10, 3600))):
+    """Start building the owner's whole record as one ZIP (full_export.py).
+    On every plan, as the privacy page promises: no feature gate here."""
+    _require_db()
+    # Uploads that only this process holds, because storage was down when they came.
+    held = {cid: entry for cid, entry in list(CABINET.items()) if entry.get("user_id") == ctx.tenant}
+    return {"ok": True, "export": full_export.start(get_db, ctx.tenant, held)}
+
+
+@app.get("/export/everything")
+def export_everything_status(ctx: membership.Context = Depends(membership.require_owner)):
+    return {"ok": True, "export": full_export.status(ctx.tenant)}
+
+
+@app.get("/export/everything/{export_id}/file")
+def export_everything_file(export_id: str, ctx: membership.Context = Depends(membership.require_owner)):
+    job = full_export.finished(ctx.tenant, export_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="That export is no longer here. Please make it again.")
+    return FileResponse(job.path, media_type="application/zip", filename=job.filename,
+                        headers={"Cache-Control": "no-store"})
 
 
 # ── Budgets & targets (audit #37) ─────────────────────────────────────────────
