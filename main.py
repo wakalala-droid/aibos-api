@@ -8,6 +8,7 @@ import re
 import io
 import json
 import hashlib
+import ipaddress
 import time
 import uuid
 import logging
@@ -2721,6 +2722,43 @@ def health():
         # How much of Find clients' own map directory this server knows is
         # held, and its last harvest (no Storage read here).
         "find_clients_directory": find_clients.directory_status(),
+    }
+
+
+# TEMPORARY (2 Jan 2027): what Render puts in X-Forwarded-For, measured rather
+# than guessed. The booking limit reads the last entry, and nothing Render has
+# written says whose address that is. Goes again as soon as it is answered.
+_ADDRESS_SALT = os.urandom(8)
+_CLOUDFLARE = [ipaddress.ip_network(n) for n in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+    "2a06:98c0::/29", "2c0f:f248::/32")]
+
+
+@app.get("/health/address")
+def health_address(request: Request):
+    """How the caller's own address reached this API. Kinds and a salted tag
+    per entry, never an address."""
+    def kind(value: str) -> Dict[str, Any]:
+        try:
+            ip = ipaddress.ip_address(value)
+        except ValueError:
+            return {"kind": "not an address", "tag": ""}
+        name = ("private" if ip.is_private or ip.is_loopback else
+                "cloudflare" if any(ip.version == n.version and ip in n for n in _CLOUDFLARE) else "public")
+        return {"kind": f"{name} v{ip.version}",
+                "tag": hashlib.sha256(_ADDRESS_SALT + str(ip).encode()).hexdigest()[:6]}
+
+    one = lambda h: kind(request.headers[h].strip()) if request.headers.get(h) else None  # noqa: E731
+    return {
+        "x_forwarded_for": [kind(v.strip()) for v in request.headers.get("x-forwarded-for", "").split(",") if v.strip()],
+        "x_forwarded_for_headers": len(request.headers.getlist("x-forwarded-for")),
+        "cf_connecting_ip": one("cf-connecting-ip"),
+        "true_client_ip": one("true-client-ip"),
+        "x_real_ip": one("x-real-ip"),
+        "peer": kind(request.client.host if request.client else ""),
     }
 
 
